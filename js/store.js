@@ -9,6 +9,7 @@ export const DEFAULT_SETTINGS = {
   strideM: 0, // 0이면 키로 계산
   sensitivity: 1.0,
   avoidStairs: false,
+  preferUnderground: true, // 지하·실내 통로 우선 (지상은 GPS가 되므로)
   baseLayer: 'osm', // osm | google
   autoCalibrateStride: true,
   strideSamples: [], // 지상 GPS 보폭 학습 기록 { stride, dist, steps, at }

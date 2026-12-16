@@ -31,6 +31,8 @@ button.round { width: 46px; height: 46px; border: none; border-radius: 23px; bac
 #banner { position: fixed; left: 8px; right: 62px; top: calc(66px + var(--safe-t)); z-index: 1001; background: #fff8e1; border: 1px solid #f9ab00; border-radius: 12px; padding: 10px 12px; font-size: 15px; box-shadow: 0 2px 8px rgba(0,0,0,.2); }
 #banner .row { display: flex; gap: 8px; margin-top: 8px; }
 #banner button { flex: 1; height: 38px; border-radius: 8px; border: 1px solid var(--line); background: #fff; font-weight: 600; }
+#banner .floorPick { flex-wrap: wrap; }
+#banner .floorPick button { flex: 1 0 22%; height: 52px; font-size: 18px; }
 #banner button.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
 
 #panel { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; background: #fff; border-radius: 16px 16px 0 0; box-shadow: 0 -2px 10px rgba(0,0,0,.2); padding: 10px 10px calc(10px + var(--safe-b)); }
@@ -106,3 +108,4 @@ button.round { width: 46px; height: 46px; border: none; border-radius: 23px; bac
 .calStats span { font-size: 11px; color: var(--gray); }
 .progressBar { height: 6px; background: var(--soft); border-radius: 3px; overflow: hidden; }
 .progressBar div { height: 100%; background: var(--green); }
+.warnText { color: #b06000; }

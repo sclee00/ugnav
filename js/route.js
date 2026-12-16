@@ -62,8 +62,20 @@ export function nearestEdge(area, p, level = null, { maxDist = 300 } = {}) {
   return best;
 }
 
+/**
+ * 선분의 종류: under(지하), indoor(지상이지만 건물·역 안), surface(바깥 길)
+ * 이 앱은 GPS가 안 되는 곳을 위한 것이므로 기본으로 지하·실내 통로를 강하게 선호함
+ */
+export function edgeZone(e) {
+  if (e.levels.some((l) => l < 0)) return 'under';
+  if (e.indoor || e.kind === 'corridor' || e.kind === 'elevator' || e.kind === 'escalator' || e.kind === 'platform') return 'indoor';
+  return 'surface';
+}
+export const ZONE_COST = { under: 1, indoor: 1.6, surface: 4 };
+
 function edgeCost(e, opts) {
   let c = e.len * e.factor;
+  if (opts.preferUnderground !== false) c *= ZONE_COST[edgeZone(e)];
   if (e.kind === 'steps') c *= opts.avoidStairs ? 12 : 1.4;
   if (e.kind === 'escalator') c *= 1.1;
   if (e.kind === 'elevator') c += 25;
@@ -310,7 +322,16 @@ export function nextInstruction(route, s) {
   return { ...route.steps[route.steps.length - 1], remaining: Math.max(0, route.total - s) };
 }
 
+/** 경로 중 지하·실내·바깥 길이 비율 */
+export function zoneShare(route) {
+  const m = { under: 0, indoor: 0, surface: 0 };
+  for (const sg of route.segments) m[sg.edge ? edgeZone(sg.edge) : (sg.level < 0 ? 'under' : 'surface')] += sg.len;
+  const t = route.total || 1;
+  return { under: m.under / t, indoor: m.indoor / t, surface: m.surface / t, meters: m };
+}
+
 export function summarize(route) {
   const changes = route.steps.filter((x) => x.kind === 'level').length;
-  return `${fmtDist(route.total)} · 약 ${Math.max(1, Math.round(route.total / 70))}분${changes ? ` · 층 이동 ${changes}번` : ''}`;
+  const z = zoneShare(route);
+  return `${fmtDist(route.total)} · 약 ${Math.max(1, Math.round(route.total / 70))}분${changes ? ` · 층 이동 ${changes}번` : ''} · 지하 ${Math.round(z.under * 100)}%`;
 }

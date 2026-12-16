@@ -88,6 +88,33 @@ ok(findRoute(a2, start, 0, bakery, -1)?.total === r1.total, '저장 후 복원�
 
 ok(distance(start, bakery) > 0, 'geo');
 
+// 7-1) 지하 우선: 바깥 길이 조금 짧아도 지하 통로로 가서 출구 바로 앞 계단으로 올라감
+{
+  const { zoneShare } = await import('../js/route.js');
+  const { undergroundReport, nearestUnderground } = await import('../js/underground.js');
+  const O2 = { lat: 34.70, lng: 135.50 };
+  const P2 = (e, n) => { const q = offset(offset(O2, 90, e), 0, n); return { lat: q.lat, lon: q.lng }; };
+  const M = { 1: P2(0, 0), 2: P2(0, 3), 3: P2(300, 3), 4: P2(10, 0), 5: P2(320, 0), 6: P2(320, 3), 7: P2(500, 80), 8: P2(520, 80) };
+  const W = (id, nodes, tags) => ({ type: 'way', id, nodes, tags, geometry: nodes.map((n) => M[n]) });
+  const ar = buildArea({ elements: [
+    W(1, [1, 2], { highway: 'steps', level: '-1;0' }), // 출발점 바로 옆 계단
+    W(2, [2, 3], { highway: 'footway' }), // 바깥 길 300m
+    W(3, [3, 6], { highway: 'footway' }),
+    W(4, [1, 4, 5], { highway: 'footway', indoor: 'yes', level: '-1' }), // 지하 통로 320m
+    W(5, [5, 6], { highway: 'steps', level: '-1;0' }), // 출구 계단
+    W(6, [7, 8], { highway: 'corridor', level: '-1' }), // 떨어진 지하 통로 조각
+  ] });
+  const st = { lat: M[1].lat, lng: M[1].lon }, ex = { lat: M[6].lat, lng: M[6].lon };
+  const plain = findRoute(ar, st, -1, ex, 0, { preferUnderground: false });
+  const pref = findRoute(ar, st, -1, ex, 0, {});
+  ok(zoneShare(plain).surface > 0.8, `지하 우선 끔: 바깥 길 ${Math.round(zoneShare(plain).surface * 100)}%`);
+  ok(zoneShare(pref).under > 0.9 && pref.total < plain.total + 40, `지하 우선(기본): 지하 ${Math.round(zoneShare(pref).under * 100)}%, ${Math.round(pref.total)}m`);
+  const rep = undergroundReport(ar);
+  ok(rep.components.length === 2 && rep.links >= 2, `지하 통로 덩어리 ${rep.components.length}개, 연결 계단 ${rep.links}곳`);
+  const nu = nearestUnderground(ar, { lat: M[4].lat + 0.00005, lng: M[4].lon }, 20);
+  ok(nu && nu.level === -1, '찍은 곳 근처 지하 통로 찾기');
+}
+
 // 8) 지상 GPS 보폭 학습 (보폭 0.72m로 걸으며 GPS 흔들림·나쁜 값 섞음)
 {
   const { StrideCalibrator, averageStride } = await import('../js/stridecal.js');

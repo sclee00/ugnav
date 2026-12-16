@@ -2,7 +2,8 @@
 import { distance, bearing, offset, angleDiff, fmtDist, compassWord, projectToSegment } from './geo.js';
 import { levelName, parseFloorText } from './levels.js';
 import { fetchAreaTiled, splitBBox, buildArea, serializeArea, deserializeArea, searchPois, poiLabel, norm } from './osm.js';
-import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge } from './route.js';
+import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge, zoneShare } from './route.js';
+import { undergroundReport, describeUnderground } from './underground.js';
 import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
 import { StrideCalibrator, averageStride } from './stridecal.js';
 import { fileToJpegBase64, locateFromPhoto } from './vision.js';
@@ -338,7 +339,7 @@ function nextStepGuide() {
   if (!S.dest) return { icon: '🔍', text: '위 검색창에서 목적지를 찾아 주세요', sub: '가게 이름, 역 이름, 출구 번호 모두 돼요', act: 'search' };
   if (!S.pos) {
     const fl = S.dest.level != null ? ` (${levelName(S.dest.level)})` : '';
-    return { icon: '📍', text: '이제 지금 위치를 잡아 주세요', sub: `🎯 ${S.dest.name || '목적지'}${fl} · 📷 간판 찍기 또는 📍 지도에서 누르기`, act: 'pick' };
+    return { icon: '📍', text: '이제 지금 위치를 잡아 주세요', sub: `🎯 ${S.dest.name || '목적지'}${fl} · 📷 간판 찍기 또는 📍 지도에서 누르기 (먼저 층을 골라요)`, act: 'pick' };
   }
   return { icon: '⚠️', text: '경로를 찾지 못했어요', sub: '눌러서 다시 계산 · 지도 범위를 넓혀 받으면 나아질 수 있어요', act: 'reroute' };
 }
@@ -413,7 +414,7 @@ function setDest(d) {
 function computeRoute(silent = false) {
   if (!S.dest || !S.pos) return;
   if (!S.area) { toast('먼저 메뉴에서 "이 지역 지도 받기"를 해 주세요'); return; }
-  const r = findRoute(S.area, S.pos, S.posLevel, S.dest, S.dest.level, { avoidStairs: S.settings.avoidStairs });
+  const r = findRoute(S.area, S.pos, S.posLevel, S.dest, S.dest.level, { avoidStairs: S.settings.avoidStairs, preferUnderground: S.settings.preferUnderground !== false });
   if (!r) {
     S.route = null;
     toast('이 지역 지도 데이터로는 경로를 찾지 못했어요. 지도 범위를 넓혀 다시 받거나, 구글 지도 링크를 써 주세요', 5000);
@@ -427,7 +428,10 @@ function computeRoute(silent = false) {
   if (!silent) {
     const b = L.latLngBounds(r.points.map((p) => [p.lat, p.lng]));
     map.fitBounds(b, { paddingTopLeft: [20, 80], paddingBottomRight: [60, 220] });
-    toast(`경로: ${summarize(r)}${S.dest.level == null ? ' · 목적지 층은 추정' : ''}`, 4000);
+    const z = zoneShare(r);
+    if (S.settings.preferUnderground !== false && r.total > 150 && z.surface > 0.4) {
+      toast(`지하 통로 데이터가 이 구간에서 끊겨 있어 바깥 길이 ${Math.round(z.surface * 100)}% 섞였어요. 메뉴 → 지하 통로 확인에서 데이터 상태를 볼 수 있어요`, 6000);
+    } else toast(`경로: ${summarize(r)}${S.dest.level == null ? ' · 목적지 층은 추정' : ''}`, 4000);
   } else toast('경로를 다시 계산했어요');
   redrawAll();
 }
@@ -487,7 +491,7 @@ actions.pickResult = (d) => {
   if (d.as === 'dest') setDest(target);
   else {
     closeSheet();
-    setPosition(target, target.level ?? S.level, `「${target.name}」 앞`);
+    setPosition(target, S.chosenLevel ?? target.level ?? S.level, `「${target.name}」 앞`);
     if (target.level == null) toast(`층을 모르는 장소예요. 지금 층이 ${levelName(S.level)}가 아니면 오른쪽 층 버튼으로 바꿔 주세요`, 4500);
   }
 };
@@ -507,7 +511,7 @@ $('photoInput').onchange = async (e) => {
   }
   try {
     const near = S.pos || (() => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; })();
-    const r = await locateFromPhoto({ apiKey: S.settings.geminiKey, model: S.settings.geminiModel, base64, area: S.area, near, level: S.pos ? S.posLevel : null });
+    const r = await locateFromPhoto({ apiKey: S.settings.geminiKey, model: S.settings.geminiModel, base64, area: S.area, near, level: S.chosenLevel ?? (S.pos ? S.posLevel : null) });
     S.vision = r;
     const floor = parseFloorText(r.floorHint);
     const chips = [...new Set([...r.visibleText, ...r.exitNumbers])].slice(0, 20);
@@ -541,14 +545,40 @@ actions.visionPick = (d) => {
   if (!m) return;
   closeSheet();
   const fl = parseFloorText(S.vision.floorHint);
-  const lv = !m.poi.levelGuessed ? (fl != null && m.poi.levels.includes(fl) ? fl : m.poi.levels[0]) : (fl ?? S.level);
+  // 직접 고른 층을 가장 믿음
+  const lv = S.chosenLevel ?? (!m.poi.levelGuessed ? (fl != null && m.poi.levels.includes(fl) ? fl : m.poi.levels[0]) : (fl ?? S.level));
   setPosition(m.poi, lv, `「${poiLabel(m.poi)}」 간판 근처`);
 };
 
 // ───────── 지도에서 위치·방향 찍기 ─────────
-$('btnPick').onclick = () => {
-  S.pick = 'pos';
-  showBanner(`지금 서 있는 곳을 지도에서 눌러 주세요. 층은 <b>${levelName(S.level)}</b>로 잡혀요 (다르면 오른쪽 층 버튼을 먼저 바꿔 주세요).<div class="row"><button data-act="cancelPick">취소</button></div>`);
+// 출발 층 고르기: 위치를 잡기 전에 "지금 몇 층인가요?"를 먼저 물음
+function floorChoices() {
+  const lv = (S.area?.levels || [0]).filter((l) => l < 0).sort((a, b) => b - a); // B1, B2, …
+  return [...lv, 0];
+}
+function askFloor(next) {
+  const choices = floorChoices();
+  const def = S.chosenLevel != null && choices.includes(S.chosenLevel) ? S.chosenLevel : choices.includes(-1) ? -1 : 0;
+  showBanner(`<b>지금 몇 층에 있나요?</b><div class="row floorPick">${choices.map((l) => `<button class="${l === def ? 'primary' : ''}" data-act="chooseFloor" data-lv="${l}" data-next="${next}">${levelName(l)}</button>`).join('')}</div><div class="row"><button data-act="cancelPick">취소</button></div>`);
+}
+actions.chooseFloor = (d) => {
+  const lv = Number(d.lv);
+  S.chosenLevel = lv;
+  S.level = lv;
+  S.showAllFloors = false;
+  redrawAll();
+  if (d.next === 'photo') {
+    hideBanner();
+    $('photoInput').click(); // 버튼을 누른 그 순간에 카메라를 열어야 Safari가 허용함
+  } else {
+    S.pick = 'pos';
+    showBanner(`<b>${levelName(lv)}</b>에서 지금 서 있는 곳을 지도에서 눌러 주세요. ${levelName(lv)} 통로가 진하게 보여요.<div class="row"><button data-act="cancelPick">취소</button></div>`);
+  }
+};
+$('btnPick').onclick = () => { if (!S.area) { toast('먼저 메뉴 → "이 지역 지도 받기"를 해 주세요'); return; } askFloor('pick'); };
+$('btnPhoto').onclick = () => {
+  if (!S.area) { toast('먼저 메뉴 → "이 지역 지도 받기"를 해 주세요'); return; }
+  askFloor('photo');
 };
 actions.cancelPick = () => { S.pick = null; hideBanner(); };
 map.on('click', (e) => {
@@ -558,8 +588,13 @@ map.on('click', (e) => {
     S.pick = null;
     // 가까운 길 위로 살짝 붙임
     let q = p;
-    if (S.area) { const ne = nearestEdge(S.area, p, S.level, { maxDist: 15 }); if (ne && ne.edge.levels.includes(S.level)) q = ne.point; }
-    setPosition(q, S.level, '지도에서 찍은 위치');
+    const lv = S.chosenLevel ?? S.level;
+    if (S.area) {
+      const ne = nearestEdge(S.area, p, lv, { maxDist: 25 });
+      if (ne && ne.edge.levels.includes(lv)) q = ne.point;
+      else toast(`찍은 곳 근처에 ${levelName(lv)} 통로 데이터가 없어요. 찍은 자리 그대로 ${levelName(lv)}로 잡았어요`, 4500);
+    }
+    setPosition(q, lv, '지도에서 찍은 위치');
   } else if (S.pick === 'face') {
     S.pick = null;
     hideBanner();
@@ -857,10 +892,9 @@ async function downloadArea() {
       console.warn(e);
     }
     useArea(area, key);
-    const underground = area.levels.filter((l) => l < 0);
     body.innerHTML = `<p><b>${esc(name)}</b> ${saved ? '저장 완료 (오프라인에서도 사용 가능)' : '— 지금은 쓸 수 있지만 휴대폰에 저장하지 못했어요 (저장 공간 부족). 받아 둔 지역을 몇 개 지우거나 범위를 줄여 주세요.'}</p>
       <p class="muted">통로 ${area.stats.edges.toLocaleString()}구간 · 장소 ${area.stats.pois.toLocaleString()}곳 · 층 ${area.levels.map(levelName).join(', ')}</p>
-      ${underground.length ? '' : '<p class="muted">⚠️ 이 범위에는 지하층 정보가 거의 없어요. 지하상가가 OpenStreetMap에 그려져 있지 않을 수 있어요.</p>'}`;
+      ${ugSummaryHtml(area).html}`;
   } catch (e) {
     const aborted = downloadCtl?.signal.aborted;
     body.innerHTML = aborted
@@ -874,7 +908,8 @@ actions.cancelDownload = () => downloadCtl?.abort();
 function useArea(area, key) {
   S.area = area;
   S.areaKey = key;
-  if (!area.levels.includes(S.level)) S.level = area.levels.includes(-1) ? -1 : area.levels[0];
+  if (!S.pos && area.levels.includes(-1)) S.level = -1; // 이 앱은 지하용: 처음엔 B1을 보여 줌
+  else if (!area.levels.includes(S.level)) S.level = area.levels.includes(-1) ? -1 : area.levels[0];
   if (S.dest && S.pos) computeRoute(true);
   redrawAll();
 }
@@ -902,6 +937,22 @@ actions.delArea = async (d) => {
   showAreas();
 };
 
+// ───────── 지하 통로 데이터 확인 ─────────
+function ugSummaryHtml(area) {
+  const rep = undergroundReport(area);
+  const d = describeUnderground(rep, levelName);
+  return { rep, html: `<p class="${d.level === 'ok' ? '' : 'warnText'}">${d.level === 'ok' ? '✅' : '⚠️'} ${esc(d.text)}</p>` };
+}
+actions.ugReport = () => {
+  if (!S.area) { toast('먼저 메뉴 → "이 지역 지도 받기"를 해 주세요'); return; }
+  const { rep, html } = ugSummaryHtml(S.area);
+  const top = rep.components.slice(0, 6);
+  openSheet('지하 통로 확인', `${html}
+    ${top.length ? `<ul class="list">${top.map((c, i) => `<li><div class="t">덩어리 ${i + 1}: ${fmtDist(c.lenM)}</div><div class="s">${[...c.levels].sort((a, b) => b - a).map(levelName).join('·')}</div>${c.center ? `<div class="btns"><button class="btn" data-act="ugJump" data-lat="${c.center.lat}" data-lng="${c.center.lng}" data-lv="${Math.max(...c.levels)}">지도에서 보기</button></div>` : ''}</li>`).join('')}</ul>` : ''}
+    <p class="muted">덩어리끼리는 지하로 이어져 있지 않아요. 경로가 덩어리 사이를 지나면 계단으로 올라가 바깥 길로 이어져요. 데이터는 OpenStreetMap 그대로예요.</p>`);
+};
+actions.ugJump = (d) => { closeSheet(); S.level = Number(d.lv); map.setView([Number(d.lat), Number(d.lng)], 17); redrawAll(); };
+
 // ───────── 메뉴·설정 ─────────
 const PLACES = [
   ['우메다 (梅田) 지하상가', 34.7025, 135.4980],
@@ -917,6 +968,8 @@ $('btnMenu').onclick = () => {
     <ul class="list">
       <li><div class="t">이 지역 지도 받기</div><div class="s">지금 화면 범위의 통로·층·가게 정보를 받아 저장해요. 지하로 내려가기 전에 지상에서 해 두세요.</div>
         <div class="btns"><button class="btn primary" data-act="download">지금 화면 받기</button><button class="btn" data-act="areas">받아 둔 지역</button></div></li>
+      <li><div class="t">지하 통로 확인</div><div class="s">받아 둔 지역에 지하 통로 데이터가 얼마나 있고, 이어져 있는지 봐요.</div>
+        <div class="btns"><button class="btn" data-act="ugReport">확인하기</button></div></li>
       <li><div class="t">지도 이동</div><div class="chips">${PLACES.map((p, i) => `<button class="chip" data-act="jump" data-i="${i}">${esc(p[0])}</button>`).join('')}</div></li>
       <li><div class="t">지상에서 GPS로 시작 (선택)</div><div class="s">밖에 있을 때만 쓸모 있어요. 지하에서는 간판 사진이나 지도 찍기를 쓰세요.</div>
         <div class="btns"><button class="btn" data-act="gps">GPS로 한 번 위치 잡기</button></div></li>
@@ -1055,6 +1108,7 @@ actions.settings = () => {
     <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 보폭 자동 보정</label>
     <label>걸음 감지 민감도 (작을수록 예민)</label>
     <input type="number" name="sensitivity" value="${esc(s.sensitivity)}" step="0.1" min="0.5" max="2.5">
+    <label class="check"><input type="checkbox" name="preferUnderground" ${s.preferUnderground !== false ? 'checked' : ''}> 지하 통로 우선 (바깥 길은 되도록 피함)</label>
     <label class="check"><input type="checkbox" name="avoidStairs" ${s.avoidStairs ? 'checked' : ''}> 계단 피하기 (캐리어·유모차: 엘리베이터·에스컬레이터 우선)</label>
     <label>배경지도</label>
     <select name="baseLayer"><option value="osm" ${s.baseLayer === 'osm' ? 'selected' : ''}>OpenStreetMap (키 필요 없음)</option><option value="google" ${s.baseLayer === 'google' ? 'selected' : ''}>Google (Map Tiles API 필요)</option></select>
@@ -1075,6 +1129,7 @@ document.addEventListener('submit', (e) => {
   s.strideM = Number(f.get('strideM')) || 0;
   s.sensitivity = Math.min(2.5, Math.max(0.5, Number(f.get('sensitivity')) || 1));
   s.avoidStairs = f.get('avoidStairs') === 'on';
+  s.preferUnderground = f.get('preferUnderground') === 'on';
   s.autoCalibrateStride = f.get('autoCalibrateStride') === 'on';
   s.baseLayer = String(f.get('baseLayer'));
   saveSettings(s);
