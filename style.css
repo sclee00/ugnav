@@ -96,3 +96,11 @@ button.round { width: 46px; height: 46px; border: none; border-radius: 23px; bac
 .poi-label::before { display: none; }
 .leaflet-popup-content { margin: 10px 12px; font-size: 14px; }
 .leaflet-popup-content .btns { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+
+/* 보폭 맞추기 */
+.calStats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0; text-align: center; }
+.calStats div { background: var(--soft); border-radius: 10px; padding: 8px 2px; }
+.calStats b { display: block; font-size: 18px; }
+.calStats span { font-size: 11px; color: var(--gray); }
+.progressBar { height: 6px; background: var(--soft); border-radius: 3px; overflow: hidden; }
+.progressBar div { height: 100%; background: var(--green); }

@@ -4,6 +4,7 @@ import { levelName, parseFloorText } from './levels.js';
 import { fetchAreaTiled, splitBBox, buildArea, serializeArea, deserializeArea, searchPois, poiLabel, norm } from './osm.js';
 import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge } from './route.js';
 import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
+import { StrideCalibrator, averageStride } from './stridecal.js';
 import { fileToJpegBase64, locateFromPhoto } from './vision.js';
 import * as G from './google.js';
 import { loadSettings, saveSettings, areaStore, lastArea } from './store.js';
@@ -73,7 +74,9 @@ function openSheet(title, html) {
   $('sheetBackdrop').hidden = false;
   return $('sheetBody');
 }
+let strideCal = null; // 지상 GPS 보폭 학습 상태
 function closeSheet() {
+  if (strideCal) stopStrideCal();
   $('sheet').hidden = true;
   $('sheetBackdrop').hidden = true;
   $('sheetBody').innerHTML = '';
@@ -899,6 +902,8 @@ $('btnMenu').onclick = () => {
       <li><div class="t">지도 이동</div><div class="chips">${PLACES.map((p, i) => `<button class="chip" data-act="jump" data-i="${i}">${esc(p[0])}</button>`).join('')}</div></li>
       <li><div class="t">지상에서 GPS로 시작 (선택)</div><div class="s">밖에 있을 때만 쓸모 있어요. 지하에서는 간판 사진이나 지도 찍기를 쓰세요.</div>
         <div class="btns"><button class="btn" data-act="gps">GPS로 한 번 위치 잡기</button></div></li>
+      <li><div class="t">지상에서 보폭 맞추기 (GPS)</div><div class="s">GPS가 잘 잡히는 밖에서 100m 이상 걸으면, 걸음 수와 GPS 거리로 내 보폭을 배워 둬요. 지하에서 걸음으로 위치를 셀 때 더 정확해져요. 지금 보폭 ${stride().toFixed(2)}m${(S.settings.strideSamples || []).length ? ` · GPS로 ${S.settings.strideSamples.length}번 학습` : ''}</div>
+        <div class="btns"><button class="btn" data-act="strideCal">보폭 맞추기</button></div></li>
       <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
     </ul>
     <p class="muted">지도 데이터 © OpenStreetMap 기여자 · 사진/360° © Google 및 촬영자</p>`);
@@ -918,6 +923,101 @@ actions.gps = () => {
     { enableHighAccuracy: true, timeout: 15000 },
   );
 };
+// ───────── 지상에서 GPS로 보폭 학습 ─────────
+actions.strideCal = () => {
+  const n = (S.settings.strideSamples || []).length;
+  openSheet('지상에서 보폭 맞추기', `
+    <p>GPS가 잘 잡히는 <b>밖</b>에서, 지하에서 쓸 때처럼 휴대폰을 손에 들고 평소 걸음으로 <b>100m 이상</b> 걸어 주세요. 건물 사이보다 탁 트인 보도가 좋아요. 걷는 동안 이 창을 열어 두세요 (닫으면 멈춰요).</p>
+    <p class="muted">지금 보폭 ${stride().toFixed(2)}m${n ? ` (GPS로 ${n}번 학습한 평균)` : S.settings.strideM > 0.3 ? ' (직접 입력 또는 간판 보정)' : ' (키로 계산)'}</p>
+    <div id="calBox"></div>
+    <div class="btns">
+      <button class="btn primary" data-act="strideCalStart">시작</button>
+      ${n ? '<button class="btn danger" data-act="strideCalClear">학습 기록 지우기</button>' : ''}
+    </div>`);
+};
+actions.strideCalStart = async () => {
+  if (!navigator.geolocation) { toast('이 기기에서는 GPS를 쓸 수 없어요'); return; }
+  const perm = await requestSensorPermission();
+  if (!perm.ok) { toast('동작·방향 센서 권한이 필요해요. Safari 설정에서 "동작 및 방향 접근"을 허용해 주세요', 5000); return; }
+  if (strideCal) stopStrideCal();
+  const cal = new StrideCalibrator();
+  const st = {
+    cal, stepCount: 0, acc: null, gotFix: false, error: '',
+    stepper: new StepDetector({ sensitivity: S.settings.sensitivity, onStep: (n) => { st.stepCount = n; renderCal(); } }),
+  };
+  strideCal = st;
+  st.stepper.start();
+  st.watchId = navigator.geolocation.watchPosition(
+    (p) => {
+      if (strideCal !== st) return;
+      st.gotFix = true;
+      st.acc = p.coords.accuracy;
+      cal.addFix({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: p.timestamp || Date.now() }, st.stepCount);
+      renderCal();
+    },
+    (e) => { if (strideCal === st) { st.error = e.message || 'GPS 오류'; renderCal(); } },
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 },
+  );
+  try { st.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 지원 안 함 */ }
+  const btns = document.querySelector('#sheetBody .btns');
+  if (btns) btns.innerHTML = '<button class="btn primary" data-act="strideCalSave" id="calSave" disabled>끝내고 저장</button><button class="btn" data-act="strideCalCancel">취소</button>';
+  renderCal();
+};
+const renderCal = throttle(() => {
+  const st = strideCal;
+  const box = $('calBox');
+  if (!st || !box) return;
+  const c = st.cal;
+  const s = c.stride;
+  let msg;
+  if (st.error && !st.gotFix) msg = `GPS를 쓸 수 없어요: ${esc(st.error)}. Safari 설정에서 위치 접근을 허용해 주세요.`;
+  else if (!st.gotFix) msg = '<span class="spinner"></span>GPS 신호를 기다리는 중…';
+  else if (st.acc > c.maxAcc) msg = `GPS 오차가 커서(±${Math.round(st.acc)}m) 지금 구간은 빼고 있어요. 탁 트인 곳으로 가 주세요.`;
+  else if (c.ready) msg = '✅ 저장할 수 있어요. 더 걸으면 더 정확해져요.';
+  else msg = `계속 걸어 주세요. ${Math.max(0, Math.ceil(c.minDist - c.dist))}m 더 걸으면 저장할 수 있어요.`;
+  box.innerHTML = `<div class="calStats">
+      <div><b>${st.stepCount}</b><span>걸음</span></div>
+      <div><b>${Math.round(c.dist)}m</b><span>GPS 거리</span></div>
+      <div><b>${s ? s.toFixed(2) + 'm' : '—'}</b><span>추정 보폭</span></div>
+      <div><b>${st.acc != null ? '±' + Math.round(st.acc) + 'm' : '—'}</b><span>GPS 오차</span></div>
+    </div>
+    <div class="progressBar"><div style="width:${Math.min(100, (c.dist / c.minDist) * 100)}%"></div></div>
+    <p class="${c.ready ? '' : 'muted'}">${msg}</p>`;
+  const save = $('calSave');
+  if (save) save.disabled = !c.ready;
+}, 300);
+function stopStrideCal() {
+  const st = strideCal;
+  if (!st) return;
+  strideCal = null;
+  st.stepper.stop();
+  if (st.watchId != null) navigator.geolocation.clearWatch(st.watchId);
+  st.wakeLock?.release?.();
+}
+actions.strideCalCancel = () => { stopStrideCal(); actions.strideCal(); };
+actions.strideCalSave = () => {
+  const st = strideCal;
+  if (!st || !st.cal.ready) return;
+  const c = st.cal;
+  stopStrideCal();
+  const samples = (S.settings.strideSamples || []).concat({ stride: Math.round(c.stride * 1000) / 1000, dist: Math.round(c.dist), steps: c.steps, at: Date.now() }).slice(-10);
+  S.settings.strideSamples = samples;
+  S.settings.strideM = averageStride(samples);
+  saveSettings(S.settings);
+  updatePanel();
+  openSheet('지상에서 보폭 맞추기', `<p>보폭을 <b>${S.settings.strideM.toFixed(2)}m</b>로 저장했어요.</p>
+    <p class="muted">이번 측정 ${c.stride.toFixed(2)}m (${Math.round(c.dist)}m, ${c.steps}걸음)${samples.length > 1 ? ` · 최근 ${Math.min(5, samples.length)}번을 거리로 가중 평균` : ''}. 지하에서 간판으로 위치를 두 번 잡으면 그 사이 걸음으로 조금씩 더 다듬어져요.</p>
+    <div class="btns"><button class="btn" data-act="strideCalStart">한 번 더 하기</button><button class="btn" data-act="closeSheet">닫기</button></div>`);
+};
+actions.strideCalClear = () => {
+  if (!confirm('GPS 보폭 학습 기록을 지우고 키로 계산한 보폭으로 돌아갈까요?')) return;
+  S.settings.strideSamples = [];
+  S.settings.strideM = 0;
+  saveSettings(S.settings);
+  updatePanel();
+  actions.strideCal();
+};
+actions.closeSheet = () => closeSheet();
 actions.settings = () => {
   const s = S.settings;
   openSheet('설정', `<form class="form" id="settingsForm">
@@ -983,8 +1083,14 @@ $('btnCenter').onclick = () => {
 
 // ───────── 기타 ─────────
 function throttle(fn, ms) {
-  let t = 0;
-  return (...a) => { const now = Date.now(); if (now - t > ms) { t = now; fn(...a); } };
+  // 처음 호출은 바로, 그 뒤 ms 안의 호출은 마지막 것 한 번만 실행
+  let t = 0, timer = null, last = null;
+  return (...a) => {
+    const now = Date.now();
+    last = a;
+    if (now - t > ms) { t = now; fn(...a); return; }
+    if (!timer) timer = setTimeout(() => { timer = null; t = Date.now(); fn(...last); }, ms - (now - t));
+  };
 }
 
 // ───────── 시작 ─────────

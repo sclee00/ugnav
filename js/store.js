@@ -11,6 +11,7 @@ export const DEFAULT_SETTINGS = {
   avoidStairs: false,
   baseLayer: 'osm', // osm | google
   autoCalibrateStride: true,
+  strideSamples: [], // 지상 GPS 보폭 학습 기록 { stride, dist, steps, at }
 };
 
 export function loadSettings() {

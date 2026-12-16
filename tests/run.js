@@ -87,5 +87,31 @@ const a2 = deserializeArea(structuredClone(serializeArea(area)));
 ok(findRoute(a2, start, 0, bakery, -1)?.total === r1.total, '저장 후 복원해도 같은 경로');
 
 ok(distance(start, bakery) > 0, 'geo');
+
+// 8) 지상 GPS 보폭 학습 (보폭 0.72m로 걸으며 GPS 흔들림·나쁜 값 섞음)
+{
+  const { StrideCalibrator, averageStride } = await import('../js/stridecal.js');
+  const cal = new StrideCalibrator();
+  const O = { lat: 34.70, lng: 135.49 };
+  let rnd = 1; const r = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647 - 0.5);
+  const truth = 0.72;
+  for (let i = 0; i <= 240; i++) {
+    const t = i * 1000;
+    const steps = Math.round(i * 1.8); // 초당 1.8걸음
+    const along = steps * truth;
+    const p = offset(O, 60, along);
+    const bad = i % 37 === 5; // 가끔 정확도 나쁜 값
+    const jump = i === 120; // 순간이동 값
+    const q = jump ? offset(p, 150, 80) : offset(p, r() * 360 + 180, Math.abs(r()) * 6);
+    cal.addFix({ lat: q.lat, lng: q.lng, acc: bad ? 40 : 6 + Math.abs(r()) * 5, t }, steps);
+  }
+  ok(cal.ready, `GPS 보폭 학습 완료 (${Math.round(cal.dist)}m, ${cal.steps}걸음)`);
+  ok(Math.abs(cal.stride - truth) < 0.05, `학습한 보폭 ${cal.stride.toFixed(3)} ≈ ${truth}`);
+  ok(cal.rejected > 0, `나쁜 GPS 값 버림 ${cal.rejected}개`);
+  const idle = new StrideCalibrator();
+  for (let i = 0; i < 60; i++) { const q = offset(O, r() * 360 + 180, Math.abs(r()) * 5); idle.addFix({ lat: q.lat, lng: q.lng, acc: 8, t: i * 1000 }, i); }
+  ok(idle.dist < 20 && !idle.ready, `제자리에서는 거리가 쌓이지 않음 (${idle.dist.toFixed(1)}m)`);
+  ok(averageStride([{ stride: 0.7, dist: 100 }, { stride: 0.8, dist: 300 }]) === 0.78, '여러 번 학습 가중 평균');
+}
 console.log(fails ? `\n실패 ${fails}개` : '\n모두 통과');
 process.exit(fails ? 1 : 0);
