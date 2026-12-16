@@ -14,13 +14,15 @@ button { font: inherit; color: inherit; }
 #searchInput { width: 100%; height: 46px; border: none; border-radius: 23px; padding: 0 18px; font-size: 16px; box-shadow: 0 1px 6px rgba(0,0,0,.25); background: #fff; }
 button.icon { width: 46px; height: 46px; border: none; border-radius: 23px; background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.25); font-size: 20px; }
 
-#floors { position: fixed; right: 8px; top: calc(66px + var(--safe-t)); z-index: 1000; display: flex; flex-direction: column; background: #fff; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.25); overflow: hidden; max-height: 45vh; overflow-y: auto; }
-#floors button { width: 46px; height: 40px; border: none; border-bottom: 1px solid var(--line); background: #fff; font-weight: 600; font-size: 14px; position: relative; }
+#floors { position: fixed; right: 8px; top: calc(66px + var(--safe-t)); z-index: 1000; display: flex; flex-direction: column; background: #fff; border-radius: 10px; box-shadow: 0 1px 6px rgba(0,0,0,.25); max-height: min(38vh, 320px); overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+#floors button { flex-shrink: 0; width: 46px; height: 40px; border: none; border-bottom: 1px solid var(--line); background: #fff; font-weight: 600; font-size: 14px; position: relative; }
 #floors button:last-child { border-bottom: none; }
 #floors button.on { background: var(--blue); color: #fff; }
 #floors button.me::after { content: ''; position: absolute; left: 4px; top: 50%; width: 6px; height: 6px; margin-top: -3px; border-radius: 3px; background: var(--blue); }
 #floors button.on.me::after { background: #fff; }
 #floors button.more { font-size: 11px; font-weight: 600; color: var(--blue); height: 44px; line-height: 1.2; }
+#floors button.mine { background: #e8f0fe; }
+#status .link { color: var(--blue); text-decoration: underline; cursor: pointer; }
 #floors button.route { box-shadow: inset -4px 0 0 #8ab4f8; }
 
 #mapButtons { position: fixed; right: 8px; bottom: calc(196px + var(--safe-b)); z-index: 1000; }

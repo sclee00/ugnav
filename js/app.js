@@ -128,13 +128,28 @@ function renderFloors() {
   const nav = $('floors');
   const { shown, hidden } = visibleLevels();
   const routeLv = new Set(S.route ? S.route.segments.map((s) => s.level) : []);
-  nav.innerHTML = shown.map((lv) => `<button data-act="floor" data-lv="${lv}" class="${lv === S.level ? 'on' : ''} ${lv === S.posLevel && S.pos ? 'me' : ''} ${routeLv.has(lv) ? 'route' : ''}">${levelName(lv)}</button>`).join('')
-    + (hidden > 0 ? `<button data-act="allFloors" class="more" aria-label="위층 더 보기">위층<br>+${hidden}</button>`
-      : S.showAllFloors && (S.area?.levels.length || 0) > 6 ? '<button data-act="allFloors" class="more">접기</button>' : '');
+  const many = (S.area?.levels.length || 0) > 6;
+  let top = '';
+  // 다른 층을 보고 있으면 맨 위에 "내 층으로" 버튼
+  if (S.pos && S.level !== S.posLevel) top += `<button data-act="myFloor" class="more mine" aria-label="내 층으로">내 층<br>${levelName(S.posLevel)}</button>`;
+  if (hidden > 0) top += `<button data-act="allFloors" class="more" aria-label="위층 더 보기">위층<br>+${hidden}</button>`;
+  else if (S.showAllFloors && many) top += '<button data-act="allFloors" class="more">접기</button>';
+  nav.innerHTML = top + shown.map((lv) => `<button data-act="floor" data-lv="${lv}" class="${lv === S.level ? 'on' : ''} ${lv === S.posLevel && S.pos ? 'me' : ''} ${routeLv.has(lv) ? 'route' : ''}">${levelName(lv)}</button>`).join('');
+  // 지금 보는 층이 목록 안에서 보이도록 스크롤
+  const on = nav.querySelector('button.on');
+  if (on && nav.scrollHeight > nav.clientHeight) {
+    const want = on.offsetTop - (nav.clientHeight - on.offsetHeight) / 2;
+    nav.scrollTop = Math.max(0, want);
+  }
 }
 actions.allFloors = () => { S.showAllFloors = !S.showAllFloors; renderFloors(); };
-actions.floor = (d) => { S.level = Number(d.lv); redrawAll(); };
-
+actions.myFloor = () => { if (S.pos) { S.level = S.posLevel; S.showAllFloors = false; redrawAll(); } };
+actions.floor = (d) => {
+  S.level = Number(d.lv);
+  // 펼친 위층 목록에서 골랐으면 다시 접음 (고른 층은 접어도 보임)
+  S.showAllFloors = false;
+  redrawAll();
+};
 function drawFloor() {
   floorLayer.clearLayers();
   poiLayer.clearLayers();
@@ -272,7 +287,9 @@ function redrawAll() {
 function updatePanel() {
   const h = S.heading;
   $('stPos').textContent = S.pos ? `📍 ${S.posSource || '위치 잡힘'}` : '위치 미정 — 간판을 찍거나 지도에서 찍어 주세요';
-  $('stFloor').textContent = S.pos ? `층 ${levelName(S.posLevel)}${S.posLevel !== S.level ? ` (보는 층 ${levelName(S.level)})` : ''}` : `보는 층 ${levelName(S.level)}`;
+  const other = S.pos && S.posLevel !== S.level;
+  $('stFloor').textContent = S.pos ? `층 ${levelName(S.posLevel)}${other ? ` (보는 층 ${levelName(S.level)} · 눌러서 돌아가기)` : ''}` : `보는 층 ${levelName(S.level)}`;
+  $('stFloor').classList.toggle('link', !!other);
   $('stSteps').textContent = `👣 ${S.steps}걸음 · 보폭 ${stride().toFixed(2)}m`;
   const hd = $('stHeading');
   if (h && h.heading != null) {
@@ -732,6 +749,7 @@ function stepFree(st) {
 
 // ───────── 목적지 사진·360° ─────────
 $('btnDest').onclick = () => actions.destInfo();
+$('stFloor').onclick = () => actions.myFloor();
 actions.destInfo = async () => {
   hideBanner();
   const d = S.dest;
