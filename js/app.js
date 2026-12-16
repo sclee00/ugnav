@@ -9,6 +9,8 @@ import { StrideCalibrator, averageStride } from './stridecal.js';
 import { fileToJpegBase64, locateFromPhoto } from './vision.js';
 import * as G from './google.js';
 import { loadSettings, saveSettings, areaStore, lastArea } from './store.js';
+import { routeHistory } from './history.js';
+import { coverage, supersededBy, inBBox, approxBytes, fmtBytes } from './areas.js';
 
 /* global L */
 const $ = (id) => document.getElementById(id);
@@ -342,6 +344,7 @@ function updatePanel() {
 }
 
 function nextStepGuide() {
+  if (!S.area && S.areaMetas?.length) return { icon: '🗺️', text: '받아 둔 지도를 불러와 주세요', sub: `받은 지도 ${S.areaMetas.length}개 · 눌러서 목록 열기 (다시 받을 필요 없어요)`, act: 'areas' };
   if (!S.area) return { icon: '🗺️', text: '먼저 이 지역 지도를 받아 주세요', sub: '☰ 메뉴 → 이 지역 지도 받기 (눌러서 열기)', act: 'menu' };
   if (!S.dest) return { icon: '🔍', text: '위 검색창에서 목적지를 찾아 주세요', sub: '가게 이름, 역 이름, 출구 번호 모두 돼요', act: 'search' };
   if (!S.pos) {
@@ -358,6 +361,7 @@ function stride() {
 
 // ───────── 위치 ─────────
 function setPosition(p, level, source) {
+  S.recordRoute = true; // 사람이 위치를 정해 경로가 바뀌면 최근 경로에 남김(걷는 중 자동 재계산은 제외)
   S.pos = { lat: p.lat, lng: p.lng };
   S.posLevel = level ?? S.posLevel ?? S.level;
   S.level = S.posLevel;
@@ -389,6 +393,7 @@ function setPosition(p, level, source) {
   map.setView([p.lat, p.lng], Math.max(map.getZoom(), 18));
   if (!S.route && S.dest) computeRoute();
   else redrawAll();
+  S.recordRoute = false;
 }
 
 // ───────── 목적지·경로 ─────────
@@ -432,6 +437,8 @@ function computeRoute(silent = false) {
   S.progress = 0;
   S.holdAt = null;
   S.lastFix = { progress: 0, steps: S.steps };
+  if (!silent || S.recordRoute) saveRouteHistory(r);
+  S.recordRoute = false;
   if (!silent) {
     const b = L.latLngBounds(r.points.map((p) => [p.lat, p.lng]));
     map.fitBounds(b, { paddingTopLeft: [20, 80], paddingBottomRight: [60, 220] });
@@ -443,12 +450,83 @@ function computeRoute(silent = false) {
   redrawAll();
 }
 
+// ───────── 최근 경로 ─────────
+function saveRouteHistory(r) {
+  try {
+    const fromName = String(S.posSource || '').replace(/ \(최근 경로\)$/, '').replace(/^「(.*)」 앞$/, '$1') || '찍은 곳';
+    routeHistory.add({
+      from: { name: fromName, lat: S.pos.lat, lng: S.pos.lng, level: S.posLevel },
+      to: { name: S.dest.name || '목적지', lat: S.dest.lat, lng: S.dest.lng, level: S.dest.level ?? null, poiId: S.dest.poiId, placeId: S.dest.placeId, source: S.dest.source },
+      areaKey: S.areaKey,
+      total: r.total,
+      summary: summarize(r),
+    });
+  } catch (e) { console.warn('경로 기록 실패', e); }
+}
+const lvTxt = (l) => (l == null ? '' : `${levelName(l)} `);
+function showHistory() {
+  const list = routeHistory.list();
+  openSheet('최근 경로', list.length ? `<ul class="list">${list.map((h) => `<li>
+      <div class="t">${esc(lvTxt(h.from.level))}${esc(h.from.name)} → ${esc(lvTxt(h.to.level))}${esc(h.to.name)}</div>
+      <div class="s">${esc(h.summary || '')}${h.summary ? ' · ' : ''}${new Date(h.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</div>
+      <div class="btns"><button class="btn primary" data-act="histLoad" data-id="${esc(h.id)}">경로 다시 보기</button><button class="btn" data-act="histDest" data-id="${esc(h.id)}">목적지만 쓰기</button><button class="btn danger" data-act="histDel" data-id="${esc(h.id)}">지우기</button></div>
+    </li>`).join('')}</ul>
+    <div class="btns"><button class="btn danger" data-act="histClear">기록 모두 지우기</button></div>
+    <p class="muted">경로를 찾을 때마다 여기에 남아요 (최근 30개, 이 휴대폰에만 저장).</p>`
+    : '<p class="muted">아직 기록이 없어요. 목적지와 지금 위치를 정해 경로를 찾으면 여기에 남아요.</p>');
+}
+$('btnHistory').onclick = () => showHistory();
+actions.history = () => showHistory();
+
+// 기록의 경로가 있는 지역 지도를 준비: 지금 지도에 있으면 그대로, 아니면 그때 쓴 지역(또는 두 점을 담은 받아 둔 지역)을 불러옴
+async function ensureAreaFor(h) {
+  const pts = [h.from, h.to];
+  if (S.area && pts.every((p) => inBBox(S.area.bbox, p))) return true;
+  const all = await refreshAreaMetas();
+  const rec = all.find((a) => a.key === h.areaKey && pts.every((p) => inBBox(a.bbox, p))) || all.find((a) => pts.every((p) => inBBox(a.bbox, p)));
+  if (!rec) return false;
+  return !!(await loadAreaKey(rec.key, { fit: false }));
+}
+function histDestObj(h) {
+  return { name: h.to.name, lat: h.to.lat, lng: h.to.lng, level: h.to.level, poiId: h.to.poiId || undefined, placeId: h.to.placeId || undefined, source: h.to.source || 'history' };
+}
+actions.histLoad = async (d) => {
+  const h = routeHistory.get(d.id);
+  if (!h) return;
+  closeSheet();
+  if (!(await ensureAreaFor(h))) {
+    map.fitBounds(L.latLngBounds([[h.from.lat, h.from.lng], [h.to.lat, h.to.lng]]).pad(0.3));
+    toast('이 경로가 있는 지역 지도가 없어요. 메뉴 → "지금 화면 받기"로 받은 뒤 다시 불러와 주세요', 5000);
+    return;
+  }
+  S.route = null;
+  S.dest = histDestObj(h);
+  S.pick = null;
+  hideBanner();
+  // setPosition 이 목적지가 있으면 경로를 새로 계산함(지금 지도 데이터 기준)
+  setPosition({ lat: h.from.lat, lng: h.from.lng }, h.from.level ?? 0, `「${h.from.name}」 앞 (최근 경로)`);
+};
+actions.histDest = async (d) => {
+  const h = routeHistory.get(d.id);
+  if (!h) return;
+  closeSheet();
+  await ensureAreaFor(h);
+  setDest(histDestObj(h));
+};
+actions.histDel = (d) => { routeHistory.remove(d.id); showHistory(); };
+actions.histClear = () => {
+  if (!confirm('최근 경로 기록을 모두 지울까요?')) return;
+  routeHistory.clear();
+  showHistory();
+};
+
 // ───────── 검색 ─────────
 $('searchForm').onsubmit = (e) => {
   e.preventDefault();
   $('searchInput').blur();
   const q = $('searchInput').value.trim();
   if (q) runSearch(q, 'dest');
+  else if (routeHistory.list().length) showHistory(); // 빈 검색 → 최근 경로
 };
 
 async function runSearch(q, purpose) {
@@ -773,6 +851,7 @@ $('instruction').onclick = () => {
   } else {
     const g = nextStepGuide();
     if (g?.act === 'menu') $('btnMenu').click();
+    else if (g?.act === 'areas') showAreas();
     else if (g?.act === 'search') $('searchInput').focus();
     else if (g?.act === 'pick') $('btnPick').click();
     else if (g?.act === 'reroute') computeRoute();
@@ -875,11 +954,48 @@ function areaKeyOf(b) {
 }
 const MAX_AREA_DIAG = 5500; // m. 이보다 넓으면 데이터가 너무 커짐
 let downloadCtl = null;
-async function downloadArea() {
+// 받아 둔 지역 요약(데이터 없이 범위만) — 겹침 확인·자동 전환용으로 메모리에 들고 있음
+async function refreshAreaMetas() {
+  try {
+    const list = await areaStore.list();
+    S.areaMetas = list.map((a) => ({ key: a.key, name: a.name, savedAt: a.savedAt, bbox: a.data?.bbox, pois: a.data?.stats?.pois, bytes: approxBytes(a.data) }))
+      .filter((a) => a.bbox)
+      .sort((a, b) => b.savedAt - a.savedAt);
+  } catch (e) {
+    console.warn(e);
+    S.areaMetas = S.areaMetas || [];
+  }
+  return S.areaMetas;
+}
+async function loadAreaKey(key, { fit = true } = {}) {
+  const rec = await areaStore.get(key);
+  if (!rec) return null;
+  const area = deserializeArea(rec.data);
+  lastArea.set(key);
+  useArea(area, key);
+  if (fit) { const b = area.bbox; map.fitBounds([[b.s, b.w], [b.n, b.e]]); }
+  return rec;
+}
+const fmtDate = (t) => new Date(t).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+async function downloadArea(force = false) {
   const b = bboxFromMap();
   const diag = distance({ lat: b.s, lng: b.w }, { lat: b.n, lng: b.e });
   if (diag > MAX_AREA_DIAG) { toast(`범위가 너무 넓어요. 지도를 조금 확대해서 다시 눌러 주세요 (대각선 ${MAX_AREA_DIAG / 1000}km 이하, 지금 ${(diag / 1000).toFixed(1)}km)`, 4500); return; }
   if (diag < 150) { toast('범위가 너무 좁아요. 조금 축소해 주세요'); return; }
+  // 이미 받은 지역과 겹치면 다시 받지 않음
+  if (!force) {
+    const cov = coverage(await refreshAreaMetas(), b);
+    if (cov.frac >= 0.9 || cov.union >= 0.95) {
+      const r = cov.best;
+      const single = cov.frac >= 0.9;
+      if (single && r.key !== S.areaKey) await loadAreaKey(r.key, { fit: false });
+      openSheet('이미 받은 지역이에요', `<p>지금 화면은 ${single ? `받아 둔 <b>${esc(r.name)}</b> (${fmtDate(r.savedAt)})에 들어 있어서 다시 받지 않았어요. 그 지도를 쓰고 있어요.` : '받아 둔 지도 여러 개에 이미 들어 있어서 다시 받지 않았어요. 지도를 옮기면 그 자리의 받은 지도로 저절로 바뀌어요.'}</p>
+        <div class="btns"><button class="btn" data-act="areas">받은 지도 목록</button><button class="btn" data-act="downloadForce">그래도 새로 받기</button></div>
+        <p class="muted">새로 받으면 최신 데이터로 바뀌고, 새 범위 안에 통째로 들어가는 예전 지도는 저절로 지워져요.</p>`);
+      return;
+    }
+  }
   const tiles = splitBBox(b).length;
   const body = openSheet('이 지역 지도 받기', `<p id="dlMsg"><span class="spinner"></span>OpenStreetMap에서 통로·층·가게 정보를 받는 중…</p>
     <div class="muted" id="dlProg">범위 대각선 ${(diag / 1000).toFixed(1)}km · ${tiles}칸으로 나눠 받아요 (칸당 10~60초)</div>
@@ -907,15 +1023,21 @@ async function downloadArea() {
     const name = nearSt ? `${poiLabel(nearSt)} 주변` : `지역 ${center.lat.toFixed(3)}, ${center.lng.toFixed(3)}`;
     const key = areaKeyOf(b);
     let saved = true;
+    let removed = [];
     try {
       await areaStore.put(key, name, serializeArea(area));
       lastArea.set(key);
+      // 새 범위 안에 통째로 들어가는 예전 지도는 지워 중복을 없앰
+      removed = supersededBy(await refreshAreaMetas(), b, key);
+      for (const r of removed) await areaStore.del(r.key);
+      if (removed.length) await refreshAreaMetas();
     } catch (e) {
       saved = false;
       console.warn(e);
     }
     useArea(area, key);
     body.innerHTML = `<p><b>${esc(name)}</b> ${saved ? '저장 완료 (오프라인에서도 사용 가능)' : '— 지금은 쓸 수 있지만 휴대폰에 저장하지 못했어요 (저장 공간 부족). 받아 둔 지역을 몇 개 지우거나 범위를 줄여 주세요.'}</p>
+      ${removed.length ? `<p class="muted">새 범위 안에 들어가는 예전 지도 ${removed.length}개(${removed.map((r) => esc(r.name)).join(', ')})는 지웠어요.</p>` : ''}
       <p class="muted">통로 ${area.stats.edges.toLocaleString()}구간 · 장소 ${area.stats.pois.toLocaleString()}곳 · 층 ${area.levels.map(levelName).join(', ')}</p>
       ${ugSummaryHtml(area).html}`;
   } catch (e) {
@@ -937,28 +1059,67 @@ function useArea(area, key) {
   redrawAll();
 }
 async function showAreas() {
-  const list = (await areaStore.list()).sort((a, b) => b.savedAt - a.savedAt);
-  openSheet('받아 둔 지역', list.length ? `<ul class="list">${list.map((a) => `<li><div class="t">${esc(a.name)}${a.key === S.areaKey ? '<span class="badge">사용 중</span>' : ''}</div>
-    <div class="s">${new Date(a.savedAt).toLocaleString('ko-KR')} · 장소 ${a.data.stats?.pois ?? '?'}곳</div>
-    <div class="btns"><button class="btn primary" data-act="loadArea" data-key="${esc(a.key)}">불러오기</button><button class="btn danger" data-act="delArea" data-key="${esc(a.key)}">삭제</button></div></li>`).join('')}</ul>`
-    : '<p class="muted">아직 받은 지역이 없어요.</p>');
+  const list = await refreshAreaMetas();
+  const total = list.reduce((t, a) => t + (a.bytes || 0), 0);
+  const kmOf = (b) => `${(distance({ lat: b.s, lng: b.w }, { lat: b.s, lng: b.e }) / 1000).toFixed(1)}×${(distance({ lat: b.s, lng: b.w }, { lat: b.n, lng: b.w }) / 1000).toFixed(1)}km`;
+  openSheet('받은 지도', list.length ? `<p class="muted">${list.length}개 · 약 ${fmtBytes(total)} · 이 휴대폰에 저장돼 있어 앱을 다시 열어도 다시 받을 필요 없어요.</p>
+    <ul class="list">${list.map((a) => `<li><div class="t">${esc(a.name)}${a.key === S.areaKey ? '<span class="badge">사용 중</span>' : ''}</div>
+    <div class="s">${fmtDate(a.savedAt)} 받음 · ${kmOf(a.bbox)} · 장소 ${a.pois?.toLocaleString() ?? '?'}곳 · 약 ${fmtBytes(a.bytes)}</div>
+    <div class="btns">${a.key === S.areaKey ? '' : `<button class="btn primary" data-act="loadArea" data-key="${esc(a.key)}">불러오기</button>`}<button class="btn" data-act="areaShow" data-key="${esc(a.key)}">범위 보기</button><button class="btn danger" data-act="delArea" data-key="${esc(a.key)}">삭제</button></div></li>`).join('')}</ul>
+    <div class="btns"><button class="btn danger" data-act="delAllAreas">모두 삭제</button></div>`
+    : '<p class="muted">아직 받은 지도가 없어요. 메뉴 → "지금 화면 받기"로 받아 주세요.</p>');
 }
 actions.loadArea = async (d) => {
-  const rec = await areaStore.get(d.key);
-  if (!rec) return;
   closeSheet();
-  const area = deserializeArea(rec.data);
-  lastArea.set(d.key);
-  useArea(area, d.key);
-  const b = area.bbox;
-  map.fitBounds([[b.s, b.w], [b.n, b.e]]);
+  await loadAreaKey(d.key);
 };
+let areaRect = null;
+actions.areaShow = (d) => {
+  const a = (S.areaMetas || []).find((x) => x.key === d.key);
+  if (!a) return;
+  closeSheet();
+  const b = a.bbox;
+  if (areaRect) areaRect.remove();
+  areaRect = L.rectangle([[b.s, b.w], [b.n, b.e]], { color: '#1a73e8', weight: 3, fill: true, fillOpacity: 0.08, dashArray: '8 6', interactive: false }).addTo(map);
+  map.fitBounds([[b.s, b.w], [b.n, b.e]]);
+  toast(`「${a.name}」 범위예요`, 3000);
+  setTimeout(() => { areaRect?.remove(); areaRect = null; }, 6000);
+};
+function dropCurrentArea() {
+  S.area = null; S.areaKey = null; S.route = null; S.holdAt = null;
+  hideBanner();
+  redrawAll();
+}
 actions.delArea = async (d) => {
-  if (!confirm('이 지역 데이터를 지울까요?')) return;
+  const a = (S.areaMetas || []).find((x) => x.key === d.key);
+  if (!confirm(`「${a?.name || '이 지역'}」 지도를 지울까요? 다시 쓰려면 새로 받아야 해요.`)) return;
   await areaStore.del(d.key);
-  if (d.key === S.areaKey) { S.area = null; S.areaKey = null; redrawAll(); }
+  if (lastArea.get() === d.key) localStorage.removeItem('ugnav.lastArea');
+  if (d.key === S.areaKey) dropCurrentArea();
   showAreas();
 };
+actions.delAllAreas = async () => {
+  if (!confirm('받은 지도를 모두 지울까요?')) return;
+  for (const a of S.areaMetas || []) await areaStore.del(a.key);
+  localStorage.removeItem('ugnav.lastArea');
+  dropCurrentArea();
+  showAreas();
+};
+
+// 지도를 옮겨 지금 지도 밖으로 나가면, 그 자리를 담은 받은 지도로 저절로 바꿈(다시 받지 않도록)
+let switching = false;
+map.on('moveend', async () => {
+  if (switching || downloadCtl || S.route || !S.areaMetas?.length) return;
+  const c = map.getCenter();
+  const p = { lat: c.lat, lng: c.lng };
+  if (S.area && inBBox(S.area.bbox, p)) return;
+  const r = S.areaMetas.find((a) => a.key !== S.areaKey && inBBox(a.bbox, p));
+  if (!r) return;
+  switching = true;
+  try {
+    if (await loadAreaKey(r.key, { fit: false })) toast(`받아 둔 「${r.name}」 지도로 바꿨어요`, 2500);
+  } finally { switching = false; }
+});
 
 // ───────── 지하 통로 데이터 확인 ─────────
 function ugSummaryHtml(area) {
@@ -989,8 +1150,11 @@ const PLACES = [
 $('btnMenu').onclick = () => {
   openSheet('메뉴', `
     <ul class="list">
+      <li><div class="t">최근 경로</div><div class="s">찾아 본 경로를 눌러 다시 불러와요 (위쪽 🕘 버튼과 같아요).</div>
+        <div class="btns"><button class="btn" data-act="history">최근 경로 보기 (${routeHistory.list().length})</button></div></li>
       <li><div class="t">이 지역 지도 받기</div><div class="s">지금 화면 범위의 통로·층·가게 정보를 받아 저장해요. 지하로 내려가기 전에 지상에서 해 두세요.</div>
-        <div class="btns"><button class="btn primary" data-act="download">지금 화면 받기</button><button class="btn" data-act="areas">받아 둔 지역</button></div></li>
+        <div class="btns"><button class="btn primary" data-act="download">지금 화면 받기</button><button class="btn" data-act="areas">받은 지도 목록 (${(S.areaMetas || []).length})</button></div>
+        <div class="s">이미 받은 범위면 다시 받지 않고 받아 둔 지도를 써요.</div></li>
       <li><div class="t">지하 통로 확인</div><div class="s">받아 둔 지역에 지하 통로 데이터가 얼마나 있고, 이어져 있는지 봐요.</div>
         <div class="btns"><button class="btn" data-act="ugReport">확인하기</button></div></li>
       <li><div class="t">지도 이동</div><div class="chips">${PLACES.map((p, i) => `<button class="chip" data-act="jump" data-i="${i}">${esc(p[0])}</button>`).join('')}</div></li>
@@ -1002,7 +1166,8 @@ $('btnMenu').onclick = () => {
     </ul>
     <p class="muted">지도 데이터 © OpenStreetMap 기여자 · 사진/360° © Google 및 촬영자</p>`);
 };
-actions.download = () => { closeSheet(); setTimeout(downloadArea, 50); };
+actions.download = () => { closeSheet(); setTimeout(() => downloadArea(false), 50); };
+actions.downloadForce = () => { closeSheet(); setTimeout(() => downloadArea(true), 50); };
 actions.areas = () => showAreas();
 actions.jump = (d) => { const p = PLACES[Number(d.i)]; closeSheet(); map.setView([p[1], p[2]], 17); toast('지도를 옮겼어요. 메뉴 → "지금 화면 받기"로 이 지역 데이터를 받아 주세요', 4000); };
 actions.gps = () => {
@@ -1192,23 +1357,19 @@ function throttle(fn, ms) {
 // ───────── 시작 ─────────
 (async function init() {
   await setBaseLayer();
+  try { await navigator.storage?.persist?.(); } catch { /* 지원 안 함: 저장한 지도가 지워지지 않게 요청 */ }
   try {
+    // 마지막에 쓴 지도를 불러옴. 없으면 가장 최근에 받은 지도. (앱을 열 때마다 다시 받지 않음)
+    const metas = await refreshAreaMetas();
     const k = lastArea.get();
-    if (k) {
-      const rec = await areaStore.get(k);
-      if (rec) {
-        const area = deserializeArea(rec.data);
-        useArea(area, k);
-        const b = area.bbox;
-        map.fitBounds([[b.s, b.w], [b.n, b.e]]);
-      }
-    }
+    const key = (k && metas.some((m) => m.key === k)) ? k : metas[0]?.key;
+    if (key) await loadAreaKey(key);
   } catch (e) {
     console.warn(e);
   }
   redrawAll();
   if (!S.area) {
-    toast('메뉴(☰) → 지도 이동으로 지역을 고른 뒤 "지금 화면 받기"를 눌러 주세요', 5000);
+    toast(S.areaMetas?.length ? '받아 둔 지도를 불러오지 못했어요. ☰ 메뉴 → 받은 지도 목록에서 골라 주세요' : '메뉴(☰) → 지도 이동으로 지역을 고른 뒤 "지금 화면 받기"를 눌러 주세요', 5000);
   }
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});

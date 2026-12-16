@@ -167,6 +167,21 @@ ok(distance(start, bakery) > 0, 'geo');
   ok(r3 && r3.segments.some((x) => x.edge.kind === 'steps'), '계단 없는 층 점프보다 계단 길을 고름');
 }
 
+// 7-3) 받은 지도 겹침 확인
+{
+  const { coverage, supersededBy } = await import('../js/areas.js');
+  const A = { key: 'a', bbox: { s: 34.70, w: 135.49, n: 34.71, e: 135.50 } };
+  const B = { key: 'b', bbox: { s: 34.70, w: 135.50, n: 34.71, e: 135.51 } };
+  const inner = { s: 34.702, w: 135.492, n: 34.708, e: 135.498 };
+  ok(coverage([A, B], inner).frac > 0.99, '이미 받은 지도 안쪽 범위 → 다시 받지 않음');
+  const across = { s: 34.702, w: 135.495, n: 34.708, e: 135.505 };
+  const c = coverage([A, B], across);
+  ok(c.frac < 0.6 && c.union > 0.95, `두 지도에 걸친 범위: 한 지도 ${Math.round(c.frac * 100)}%, 합치면 ${Math.round(c.union * 100)}%`);
+  ok(coverage([A], { s: 34.72, w: 135.52, n: 34.73, e: 135.53 }).frac === 0, '떨어진 범위는 새로 받음');
+  const big = { s: 34.69, w: 135.48, n: 34.72, e: 135.505 };
+  ok(supersededBy([A, B], big, 'new').map((r) => r.key).join() === 'a', '새 지도가 통째로 품는 예전 지도만 지움');
+}
+
 // 8) 지상 GPS 보폭 학습 (보폭 0.72m로 걸으며 GPS 흔들림·나쁜 값 섞음)
 {
   const { StrideCalibrator, averageStride } = await import('../js/stridecal.js');
