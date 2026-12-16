@@ -51,12 +51,23 @@ export async function fetchArea(bbox, { signal } = {}) {
   let lastErr;
   for (const url of OVERPASS_ENDPOINTS) {
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        body: 'data=' + encodeURIComponent(q),
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        signal,
-      });
+      // 한 서버가 오래 붙잡지 않도록 100초 제한 (바깥 '중단'도 함께 반영)
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 100000);
+      const onAbort = () => ctl.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      let res;
+      try {
+        res = await fetch(url, {
+          method: 'POST',
+          body: 'data=' + encodeURIComponent(q),
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          signal: ctl.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      }
       if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
       return await res.json();
     } catch (e) {
@@ -65,6 +76,69 @@ export async function fetchArea(bbox, { signal } = {}) {
     }
   }
   throw lastErr || new Error('Overpass 서버에 연결하지 못했어요');
+}
+
+/** 큰 범위를 한 변 maxSideM 이하의 칸으로 나눔 */
+export function splitBBox(b, maxSideM = 1300) {
+  const midLat = (b.s + b.n) / 2;
+  const hM = distance({ lat: b.s, lng: b.w }, { lat: b.n, lng: b.w });
+  const wM = distance({ lat: midLat, lng: b.w }, { lat: midLat, lng: b.e });
+  const rows = Math.max(1, Math.ceil(hM / maxSideM));
+  const cols = Math.max(1, Math.ceil(wM / maxSideM));
+  const out = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      out.push({
+        s: b.s + ((b.n - b.s) * r) / rows,
+        n: b.s + ((b.n - b.s) * (r + 1)) / rows,
+        w: b.w + ((b.e - b.w) * c) / cols,
+        e: b.w + ((b.e - b.w) * (c + 1)) / cols,
+      });
+    }
+  }
+  // 가운데 칸부터 받으면, 중간에 멈춰도 쓸모 있는 데이터가 먼저 남음
+  const cy = (b.s + b.n) / 2, cx = (b.w + b.e) / 2;
+  out.sort((p, q) => Math.hypot((p.s + p.n) / 2 - cy, (p.w + p.e) / 2 - cx) - Math.hypot((q.s + q.n) / 2 - cy, (q.w + q.e) / 2 - cx));
+  return out;
+}
+
+const sleep = (ms, signal) => new Promise((res, rej) => {
+  const t = setTimeout(res, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('중단', 'AbortError')); }, { once: true });
+});
+
+/**
+ * 넓은 범위를 칸별로 차례로 받아 하나로 합침.
+ * onProgress({done, total, elements}) 로 진행 상황을 알림.
+ * 서버가 바쁘다고(429/504) 하면 잠시 기다렸다 다시 시도.
+ */
+export async function fetchAreaTiled(bbox, { signal, onProgress, maxSideM = 1300, fetchTile = fetchArea } = {}) {
+  const tiles = splitBBox(bbox, maxSideM);
+  const seen = new Set();
+  const elements = [];
+  for (let i = 0; i < tiles.length; i++) {
+    onProgress?.({ done: i, total: tiles.length, elements: elements.length });
+    let json;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        json = await fetchTile(tiles[i], { signal });
+        break;
+      } catch (e) {
+        if (signal?.aborted || attempt >= 2) throw e;
+        await sleep(4000 * (attempt + 1), signal); // 서버 혼잡 시 잠시 쉬었다 다시
+      }
+    }
+    for (const el of json.elements || []) {
+      // 같은 길이 '선 모양(geometry)'과 '중심점(center)' 두 형태로 올 수 있어 구분해서 중복 제거
+      const key = `${el.type}/${el.id}/${el.geometry ? 'g' : 'c'}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      elements.push(el);
+    }
+    if (i + 1 < tiles.length) await sleep(800, signal); // 공용 서버 배려
+  }
+  onProgress?.({ done: tiles.length, total: tiles.length, elements: elements.length });
+  return { elements };
 }
 
 const POI_KEYS = ['shop', 'amenity', 'tourism', 'office', 'railway', 'public_transport', 'entrance', 'indoor', 'leisure', 'highway'];
@@ -154,20 +228,24 @@ export function buildArea(json, bbox) {
       for (let i = 0; i < el.nodes.length; i++) {
         if (!nodes.has(el.nodes[i])) nodes.set(el.nodes[i], geom[i]);
       }
+      // 길(way) 공통 속성은 한 번만 만들고, 선분은 이를 원형(prototype)으로 공유 → 메모리 절약
+      const attrs = {
+        factor, oneway,
+        wayId: el.id,
+        levels,
+        levelGuessed: guessed,
+        connector,
+        kind: isEscalator ? 'escalator' : isSteps ? 'steps' : isElevatorWay ? 'elevator' : t.highway || 'corridor',
+        name: t.name || '',
+        indoor: !!(t.indoor || t.tunnel || (guessed === false && levels[0] < 0)),
+      };
       for (let i = 0; i + 1 < el.nodes.length; i++) {
         const a = el.nodes[i];
         const b = el.nodes[i + 1];
-        const len = distance(geom[i], geom[i + 1]);
-        const edge = {
-          a, b, len, factor, oneway,
-          wayId: el.id,
-          levels,
-          levelGuessed: guessed,
-          connector,
-          kind: isEscalator ? 'escalator' : isSteps ? 'steps' : isElevatorWay ? 'elevator' : t.highway || 'corridor',
-          name: t.name || '',
-          indoor: !!(t.indoor || t.tunnel || guessed === false && levels[0] < 0),
-        };
+        const edge = Object.create(attrs);
+        edge.a = a;
+        edge.b = b;
+        edge.len = distance(geom[i], geom[i + 1]);
         const ei = edges.length;
         edges.push(edge);
         addAdj(a, ei);
@@ -220,21 +298,60 @@ export function buildArea(json, bbox) {
   };
 }
 
-/** IndexedDB에 넣을 수 있도록 직렬화 */
+/**
+ * IndexedDB에 넣을 수 있도록 직렬화.
+ * 넓은 지역도 휴대폰에 저장할 수 있게 선분·노드는 숫자 배열(typed array)로 압축.
+ */
 export function serializeArea(area) {
+  const ways = [];
+  const wayIdx = new Map();
+  const n = area.edges.length;
+  const eA = new Float64Array(n), eB = new Float64Array(n), eLen = new Float32Array(n), eWay = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const e = area.edges[i];
+    const attrs = Object.getPrototypeOf(e);
+    let wi = wayIdx.get(attrs);
+    if (wi == null) {
+      wi = ways.length;
+      wayIdx.set(attrs, wi);
+      ways.push(attrs === Object.prototype ? { ...e } : { ...attrs });
+    }
+    eA[i] = e.a; eB[i] = e.b; eLen[i] = e.len; eWay[i] = wi;
+  }
+  const m = area.nodes.size;
+  const nId = new Float64Array(m), nLat = new Float64Array(m), nLng = new Float64Array(m);
+  let k = 0;
+  for (const [id, p] of area.nodes) { nId[k] = id; nLat[k] = p.lat; nLng[k] = p.lng; k++; }
   return {
-    ...area,
-    nodes: [...area.nodes.entries()],
-    adj: [...area.adj.entries()],
+    v: 2,
+    bbox: area.bbox, fetchedAt: area.fetchedAt, levels: area.levels, stats: area.stats,
+    pois: area.pois, shapes: area.shapes,
+    ways, eA, eB, eLen, eWay, nId, nLat, nLng,
     elevatorNodes: [...area.elevatorNodes],
   };
 }
+
 export function deserializeArea(o) {
+  if (o.v !== 2) {
+    // 첫 버전 형식
+    return { ...o, nodes: new Map(o.nodes), adj: new Map(o.adj), elevatorNodes: new Set(o.elevatorNodes) };
+  }
+  const nodes = new Map();
+  for (let i = 0; i < o.nId.length; i++) nodes.set(o.nId[i], { lat: o.nLat[i], lng: o.nLng[i] });
+  const edges = new Array(o.eA.length);
+  const adj = new Map();
+  const addAdj = (id, ei) => { let l = adj.get(id); if (!l) adj.set(id, (l = [])); l.push(ei); };
+  for (let i = 0; i < edges.length; i++) {
+    const e = Object.create(o.ways[o.eWay[i]]);
+    e.a = o.eA[i]; e.b = o.eB[i]; e.len = o.eLen[i];
+    edges[i] = e;
+    addAdj(e.a, i);
+    addAdj(e.b, i);
+  }
   return {
-    ...o,
-    nodes: new Map(o.nodes),
-    adj: new Map(o.adj),
-    elevatorNodes: new Set(o.elevatorNodes),
+    bbox: o.bbox, fetchedAt: o.fetchedAt, levels: o.levels, stats: o.stats,
+    pois: o.pois, shapes: o.shapes,
+    nodes, edges, adj, elevatorNodes: new Set(o.elevatorNodes),
   };
 }
 

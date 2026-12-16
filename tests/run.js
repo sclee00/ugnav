@@ -83,7 +83,7 @@ const r5 = findRoute(area, start, 0, bakery, -1, { avoidStairs: true });
 ok(!!r5, '계단 피하기 옵션에서도 경로(대안 없으면 계단 사용)');
 
 // 7) 직렬화
-const a2 = deserializeArea(JSON.parse(JSON.stringify(serializeArea(area))));
+const a2 = deserializeArea(structuredClone(serializeArea(area)));
 ok(findRoute(a2, start, 0, bakery, -1)?.total === r1.total, '저장 후 복원해도 같은 경로');
 
 ok(distance(start, bakery) > 0, 'geo');

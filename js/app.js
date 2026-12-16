@@ -1,7 +1,7 @@
 // 지하길 — 화면과 동작을 묶는 메인 코드
 import { distance, bearing, offset, angleDiff, fmtDist, compassWord, projectToSegment } from './geo.js';
 import { levelName, parseFloorText } from './levels.js';
-import { fetchArea, buildArea, serializeArea, deserializeArea, searchPois, poiLabel, norm } from './osm.js';
+import { fetchAreaTiled, splitBBox, buildArea, serializeArea, deserializeArea, searchPois, poiLabel, norm } from './osm.js';
 import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge } from './route.js';
 import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
 import { fileToJpegBase64, locateFromPhoto } from './vision.js';
@@ -113,9 +113,11 @@ function drawFloor() {
   if (!S.area) return;
   const a = S.area;
   const lv = S.level;
-  // 실내 공간 윤곽
+  // 실내 공간 윤곽 (화면 근처만)
+  const vb = map.getBounds().pad(0.5);
   for (const sh of a.shapes) {
     if (!sh.levels.includes(lv)) continue;
+    if (!vb.contains([sh.geom[0].lat, sh.geom[0].lng])) continue;
     const style = sh.kind === 'room'
       ? { color: '#9aa0a6', weight: 1, fillColor: '#fef7e0', fillOpacity: 0.6 }
       : { color: '#bdc1c6', weight: 1, fillColor: '#e8f0fe', fillOpacity: 0.5 };
@@ -124,9 +126,13 @@ function drawFloor() {
   // 걷는 길: 이 층은 진하게, 층 연결(계단 등)은 주황
   const lines = [];
   const connectors = [];
+  const view = map.getBounds().pad(0.5);
+  const vs = view.getSouth(), vn = view.getNorth(), vw = view.getWest(), ve = view.getEast();
   for (const e of a.edges) {
     if (!e.levels.includes(lv)) continue;
     const p1 = a.nodes.get(e.a), p2 = a.nodes.get(e.b);
+    // 화면 밖 길은 건너뜀 (넓은 지역에서도 지도가 느려지지 않게)
+    if ((p1.lat < vs && p2.lat < vs) || (p1.lat > vn && p2.lat > vn) || (p1.lng < vw && p2.lng < vw) || (p1.lng > ve && p2.lng > ve)) continue;
     (e.connector ? connectors : lines).push([[p1.lat, p1.lng], [p2.lat, p2.lng]]);
   }
   if (lines.length) L.polyline(lines, { color: lv < 0 ? '#5f6368' : '#80868b', weight: 4, opacity: 0.55, interactive: false }).addTo(floorLayer);
@@ -727,31 +733,62 @@ function bboxFromMap() {
 function areaKeyOf(b) {
   return [b.s, b.w, b.n, b.e].map((x) => x.toFixed(4)).join(',');
 }
+const MAX_AREA_DIAG = 5500; // m. 이보다 넓으면 데이터가 너무 커짐
+let downloadCtl = null;
 async function downloadArea() {
   const b = bboxFromMap();
   const diag = distance({ lat: b.s, lng: b.w }, { lat: b.n, lng: b.e });
-  if (diag > 2500) { toast('범위가 너무 넓어요. 지도를 조금 확대해서 다시 눌러 주세요 (대각선 2.5km 이하)'); return; }
+  if (diag > MAX_AREA_DIAG) { toast(`범위가 너무 넓어요. 지도를 조금 확대해서 다시 눌러 주세요 (대각선 ${MAX_AREA_DIAG / 1000}km 이하, 지금 ${(diag / 1000).toFixed(1)}km)`, 4500); return; }
   if (diag < 150) { toast('범위가 너무 좁아요. 조금 축소해 주세요'); return; }
-  const body = openSheet('이 지역 지도 받기', '<p><span class="spinner"></span>OpenStreetMap에서 통로·층·가게 정보를 받는 중… (20~60초)</p>');
+  const tiles = splitBBox(b).length;
+  const body = openSheet('이 지역 지도 받기', `<p id="dlMsg"><span class="spinner"></span>OpenStreetMap에서 통로·층·가게 정보를 받는 중…</p>
+    <div class="muted" id="dlProg">범위 대각선 ${(diag / 1000).toFixed(1)}km · ${tiles}칸으로 나눠 받아요 (칸당 10~60초)</div>
+    <div style="height:8px;background:#f1f3f4;border-radius:4px;margin:10px 0"><div id="dlBar" style="height:8px;width:0;background:#1a73e8;border-radius:4px;transition:width .3s"></div></div>
+    <div class="btns"><button class="btn danger" data-act="cancelDownload">중단</button></div>`);
+  downloadCtl = new AbortController();
+  try { await navigator.storage?.persist?.(); } catch { /* 지원 안 함 */ }
   try {
-    const json = await fetchArea(b);
+    const json = await fetchAreaTiled(b, {
+      signal: downloadCtl.signal,
+      onProgress: ({ done, total, elements }) => {
+        const prog = body.querySelector('#dlProg');
+        const bar = body.querySelector('#dlBar');
+        if (prog) prog.textContent = `${done}/${total}칸 받음 · 항목 ${elements.toLocaleString()}개`;
+        if (bar) bar.style.width = `${Math.round((done / total) * 100)}%`;
+      },
+    });
+    const msg = body.querySelector('#dlMsg');
+    if (msg) msg.innerHTML = '<span class="spinner"></span>받은 데이터를 정리·저장하는 중…';
+    await new Promise((r) => setTimeout(r, 30)); // 화면 갱신
     const area = buildArea(json, b);
     const st = area.pois.filter((p) => p.type === '역');
     const center = map.getCenter();
     const nearSt = st.sort((x, y) => distance(center, x) - distance(center, y))[0];
     const name = nearSt ? `${poiLabel(nearSt)} 주변` : `지역 ${center.lat.toFixed(3)}, ${center.lng.toFixed(3)}`;
     const key = areaKeyOf(b);
-    await areaStore.put(key, name, serializeArea(area));
-    lastArea.set(key);
+    let saved = true;
+    try {
+      await areaStore.put(key, name, serializeArea(area));
+      lastArea.set(key);
+    } catch (e) {
+      saved = false;
+      console.warn(e);
+    }
     useArea(area, key);
     const underground = area.levels.filter((l) => l < 0);
-    body.innerHTML = `<p><b>${esc(name)}</b> 저장 완료 (오프라인에서도 사용 가능)</p>
-      <p class="muted">통로 ${area.stats.edges}구간 · 장소 ${area.stats.pois}곳 · 층 ${area.levels.map(levelName).join(', ')}</p>
+    body.innerHTML = `<p><b>${esc(name)}</b> ${saved ? '저장 완료 (오프라인에서도 사용 가능)' : '— 지금은 쓸 수 있지만 휴대폰에 저장하지 못했어요 (저장 공간 부족). 받아 둔 지역을 몇 개 지우거나 범위를 줄여 주세요.'}</p>
+      <p class="muted">통로 ${area.stats.edges.toLocaleString()}구간 · 장소 ${area.stats.pois.toLocaleString()}곳 · 층 ${area.levels.map(levelName).join(', ')}</p>
       ${underground.length ? '' : '<p class="muted">⚠️ 이 범위에는 지하층 정보가 거의 없어요. 지하상가가 OpenStreetMap에 그려져 있지 않을 수 있어요.</p>'}`;
   } catch (e) {
-    body.innerHTML = `<p>받지 못했어요: ${esc(e.message)}</p><p class="muted">지하에서는 인터넷이 약할 수 있어요. 지상에서 미리 받아 두세요.</p>`;
+    const aborted = downloadCtl?.signal.aborted;
+    body.innerHTML = aborted
+      ? '<p>받기를 중단했어요.</p>'
+      : `<p>받지 못했어요: ${esc(e.message)}</p><p class="muted">공용 서버가 바쁠 수 있어요. 잠시 뒤 다시 하거나 범위를 줄여 보세요. 지하에서는 인터넷이 약할 수 있으니 지상에서 받아 두세요.</p>`;
+  } finally {
+    downloadCtl = null;
   }
 }
+actions.cancelDownload = () => downloadCtl?.abort();
 function useArea(area, key) {
   S.area = area;
   S.areaKey = key;
