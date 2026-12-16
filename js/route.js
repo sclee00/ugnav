@@ -63,11 +63,47 @@ export function nearestEdge(area, p, level = null, { maxDist = 300 } = {}) {
 }
 
 /**
+ * 점 근처 길 후보 여러 개 (가장 가까운 것 + 그보다 slack m 이내로 조금 먼 것들).
+ * 가장 가까운 길이 막다른 길·반대 방향 통로여서 멀리 돌아갔다 되돌아오는 경로를 막기 위함
+ */
+export function nearestEdges(area, p, level = null, { maxDist = 300, slack = 20, k = 4 } = {}) {
+  const all = [];
+  for (let i = 0; i < area.edges.length; i++) {
+    const e = area.edges[i];
+    const a = area.nodes.get(e.a);
+    const b = area.nodes.get(e.b);
+    if (Math.abs(a.lat - p.lat) > 0.004 && Math.abs(b.lat - p.lat) > 0.004) continue;
+    if (Math.abs(a.lng - p.lng) > 0.005 && Math.abs(b.lng - p.lng) > 0.005) continue;
+    const pr = projectToSegment(p, a, b);
+    if (pr.dist > maxDist) continue;
+    let score = pr.dist;
+    if (level != null && !e.levels.includes(level)) score += 40;
+    if (e.connector) score += 5;
+    all.push({ edgeIndex: i, edge: e, ...pr, score });
+  }
+  if (!all.length) return [];
+  all.sort((x, y) => x.score - y.score);
+  const lim = all[0].score + slack;
+  const out = [];
+  const ways = new Set();
+  for (const c of all) {
+    if (c.score > lim || out.length >= k) break;
+    // 같은 길(way)에서는 가장 가까운 한 곳만
+    const w = Object.getPrototypeOf(c.edge);
+    if (ways.has(w) && w !== Object.prototype) continue;
+    ways.add(w);
+    out.push(c);
+  }
+  return out;
+}
+
+/**
  * 선분의 종류: under(지하), indoor(지상이지만 건물·역 안), surface(바깥 길)
  * 이 앱은 GPS가 안 되는 곳을 위한 것이므로 기본으로 지하·실내 통로를 강하게 선호함
  */
 export function edgeZone(e) {
-  if (e.levels.some((l) => l < 0)) return 'under';
+  // 지하 층만 적힌 길은 지하. '-1;0' 처럼 지상까지 걸친 길은 지하 입구 쪽이라 실내로 봄
+  if (e.levels.some((l) => l < 0)) return e.levels.some((l) => l >= 0) && !e.connector ? 'indoor' : 'under';
   if (e.indoor || e.kind === 'corridor' || e.kind === 'elevator' || e.kind === 'escalator' || e.kind === 'platform') return 'indoor';
   return 'surface';
 }
@@ -86,16 +122,23 @@ function edgeCost(e, opts) {
  * 출발점·도착점(위경도+층) 사이 경로.
  * @returns {null | {points, segments, total, cum, steps}}
  */
-export function findRoute(area, start, startLevel, goal, goalLevel, opts = {}) {
-  const s = nearestEdge(area, start, startLevel);
-  const g = nearestEdge(area, goal, goalLevel);
-  if (!s || !g) return null;
+const APPROACH_FACTOR = 1.5; // 길 데이터 밖(찍은 점 → 통로)을 걷는 거리에 주는 벌점
+const LEVEL_JUMP_COST = 30;  // 계단·엘리베이터 없이 층이 바뀌는 곳(데이터상 이어진 곳)에 주는 벌점
 
-  // 가상 노드 S / T 를 각 선분 위에 끼워 넣음
+function shareLevel(e1, e2) {
+  for (const l of e1.levels) if (e2.levels.includes(l)) return true;
+  return false;
+}
+
+export function findRoute(area, start, startLevel, goal, goalLevel, opts = {}) {
+  const sc = nearestEdges(area, start, startLevel);
+  const gc = nearestEdges(area, goal, goalLevel);
+  if (!sc.length || !gc.length) return null;
+
+  // S, T 는 실제 출발점·도착점. 근처 길 후보마다 가상 노드(S0, S1… / T0, T1…)를 끼워 넣고
+  // 출발점 → 후보까지는 직선으로 걷는 짧은 '접근' 구간으로 이음
   const S = 'S', T = 'T';
-  const virt = new Map(); // id → {lat,lng}
-  virt.set(S, s.point);
-  virt.set(T, g.point);
+  const virt = new Map([[S, { lat: start.lat, lng: start.lng }], [T, { lat: goal.lat, lng: goal.lng }]]);
   const extra = new Map(); // id → [{to, cost, edge}]
   const addExtra = (from, to, cost, edge) => {
     if (!extra.has(from)) extra.set(from, []);
@@ -105,25 +148,44 @@ export function findRoute(area, start, startLevel, goal, goalLevel, opts = {}) {
     const e = pr.edge;
     const ca = edgeCost(e, opts) * pr.t;
     const cb = edgeCost(e, opts) * (1 - pr.t);
-    // 일방통행(에스컬레이터) 방향을 지킴
     if (e.oneway !== -1) { addExtra(e.a, id, ca, e); addExtra(id, e.b, cb, e); }
     if (e.oneway !== 1) { addExtra(e.b, id, cb, e); addExtra(id, e.a, ca, e); }
   };
-  splitEdge(S, s);
-  splitEdge(T, g);
-  if (s.edgeIndex === g.edgeIndex) {
+  const approach = (c, lv) => ({
+    len: c.dist, factor: 1, oneway: 0, connector: false, kind: 'approach', name: '', indoor: false,
+    levels: [lv != null && c.edge.levels.includes(lv) ? lv : c.edge.levels[0]],
+  });
+  const sIds = sc.map((c, i) => {
+    const id = 'S' + i;
+    virt.set(id, c.point);
+    const ap = approach(c, startLevel);
+    addExtra(S, id, c.dist * APPROACH_FACTOR + (c.score - c.dist), ap);
+    splitEdge(id, c);
+    return id;
+  });
+  const tIds = gc.map((c, i) => {
+    const id = 'T' + i;
+    virt.set(id, c.point);
+    const ap = approach(c, goalLevel);
+    addExtra(id, T, c.dist * APPROACH_FACTOR + (c.score - c.dist), ap);
+    splitEdge(id, c);
+    return id;
+  });
+  // 출발·도착 후보가 같은 선분 위에 있으면 바로 잇기
+  sc.forEach((s, i) => gc.forEach((g, j) => {
+    if (s.edgeIndex !== g.edgeIndex) return;
     const e = s.edge;
     const forward = g.t >= s.t;
     const ok = (forward && e.oneway !== -1) || (!forward && e.oneway !== 1);
-    if (ok) addExtra(S, T, edgeCost(e, opts) * Math.abs(g.t - s.t), e);
-  }
+    if (ok) addExtra(sIds[i], tIds[j], edgeCost(e, opts) * Math.abs(g.t - s.t), e);
+  }));
 
   const pos = (id) => virt.get(id) || area.nodes.get(id);
-  const goalPt = g.point;
+  const goalPt = virt.get(T);
   const gScore = new Map([[S, 0]]);
   const came = new Map();
   const heap = new Heap();
-  heap.push(S, distance(s.point, goalPt));
+  heap.push(S, distance(start, goalPt));
   const closed = new Set();
   let found = false;
   let guard = 0;
@@ -134,7 +196,8 @@ export function findRoute(area, start, startLevel, goal, goalLevel, opts = {}) {
     if (closed.has(cur)) continue;
     closed.add(cur);
     if (++guard > 400000) break;
-    const gc = gScore.get(cur);
+    const gcost = gScore.get(cur);
+    const prevEdge = came.get(cur)?.edge;
     const neighbors = [];
     for (const ei of area.adj.get(cur) || []) {
       const e = area.edges[ei];
@@ -144,8 +207,10 @@ export function findRoute(area, start, startLevel, goal, goalLevel, opts = {}) {
     for (const x of extra.get(cur) || []) neighbors.push(x);
     for (const nb of neighbors) {
       if (closed.has(nb.to)) continue;
-      let cost = gc + nb.cost;
+      let cost = gcost + nb.cost;
       if (area.elevatorNodes.has(nb.to)) cost += 15;
+      // 계단·엘리베이터 없이 다른 층 길로 바로 넘어가는 곳은 되도록 피함
+      if (prevEdge && !prevEdge.connector && !nb.edge.connector && !area.elevatorNodes.has(cur) && !shareLevel(prevEdge, nb.edge)) cost += LEVEL_JUMP_COST;
       if (cost < (gScore.get(nb.to) ?? Infinity)) {
         gScore.set(nb.to, cost);
         came.set(nb.to, { from: cur, edge: nb.edge });
@@ -155,7 +220,6 @@ export function findRoute(area, start, startLevel, goal, goalLevel, opts = {}) {
   }
   if (!found) return null;
 
-  // 경로 복원
   const ids = [T];
   const edgesOnPath = [];
   let c = T;
@@ -174,9 +238,14 @@ export function findRoute(area, start, startLevel, goal, goalLevel, opts = {}) {
 function buildRouteGeometry(area, ids, edgesOnPath, pos, startLevel, goalLevel, start, goal) {
   const points = ids.map((id) => ({ ...pos(id), id }));
   // 구간 층 정하기: 단일 층 선분은 그 층, 연결 선분(계단 등)은 앞뒤 문맥으로
+  // 여러 층이 적힌 '긴' 통로(연결 통로 아님)는 앞 구간의 층을 이어 받거나, 그 층이 없으면 가장 가까운 층
   const segLevels = edgesOnPath.map((e) => (e.levels.length === 1 && !e.connector ? e.levels[0] : null));
   let last = startLevel ?? segLevels.find((l) => l != null) ?? 0;
   for (let i = 0; i < segLevels.length; i++) {
+    const e = edgesOnPath[i];
+    if (segLevels[i] == null && !e.connector && e.levels.length > 1) {
+      segLevels[i] = e.levels.includes(last) ? last : e.levels.reduce((b, l) => (Math.abs(l - last) < Math.abs(b - last) ? l : b));
+    }
     if (segLevels[i] == null) segLevels[i] = last;
     else last = segLevels[i];
   }

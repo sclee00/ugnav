@@ -115,6 +115,58 @@ ok(distance(start, bakery) > 0, 'geo');
   ok(nu && nu.level === -1, '찍은 곳 근처 지하 통로 찾기');
 }
 
+// 7-2) 경로 이상 사례: 출발점 바로 옆 막다른 길, 층 두 개 적힌 긴 통로, 선로, 계단 없는 층 점프
+{
+  const { buildInstructions } = await import('../js/route.js');
+  const O3 = { lat: 34.71, lng: 135.50 };
+  const P3 = (e, n) => { const q = offset(offset(O3, 90, e), 0, n); return { lat: q.lat, lon: q.lng }; };
+  const M = {
+    1: P3(0, 0), 2: P3(-300, 0),          // 큰길(서쪽으로 300m)
+    3: P3(5, 4), 4: P3(90, 4),            // 출발점 바로 옆, 동쪽으로만 뻗은 막다른 길 (출발점에서 4m)
+    5: P3(90, 0),                          // 막다른 길이 큰길과 만나는 곳(동쪽 끝)
+    6: P3(-300, 1), 7: P3(-800, 1),       // 선로 (큰길과 나란히)
+  };
+  const W = (id, nodes, tags) => ({ type: 'way', id, nodes, tags, geometry: nodes.map((n) => M[n]) });
+  const ar = buildArea({ elements: [
+    W(1, [5, 1, 2], { highway: 'footway' }),             // 출발점에서 6m 떨어진 큰길
+    W(2, [3, 4, 5], { highway: 'footway' }),             // 막다른 곁길: 동쪽 끝에서만 큰길과 이어짐
+    W(3, [6, 7], { railway: 'rail', highway: 'footway' }),
+  ] });
+  const st = { lat: P3(10, 3).lat, lng: P3(10, 3).lon }, goal = { lat: M[2].lat, lng: M[2].lon };
+  const r = findRoute(ar, st, 0, goal, 0);
+  ok(r && r.total < 340, `출발점 옆 막다른 길로 돌아가지 않음 (${Math.round(r?.total)}m, 직선 310m)`);
+  ok(!r.steps.some((x) => x.kind === 'turn' && /되돌아|뒤로/.test(x.text)), '처음에 되돌아가는 안내 없음');
+  ok(!ar.edges.some((e) => e.wayId === 3), '선로(railway=rail)는 걷는 길에서 뺌');
+
+  // 층 두 개 적힌 긴 통로('0;1', 400m)는 층 연결 통로가 아님
+  const Q = { 1: P3(0, 50), 2: P3(400, 50), 3: P3(400, 60) };
+  const W2 = (id, nodes, tags) => ({ type: 'way', id, nodes, tags, geometry: nodes.map((n) => Q[n]) });
+  const ar2 = buildArea({ elements: [
+    W2(1, [1, 2], { highway: 'footway', level: '0;1' }),
+    W2(2, [2, 3], { highway: 'steps', level: '0;1' }),
+  ] });
+  ok(!ar2.edges[0].connector && ar2.edges[1].connector, '긴 2층 표기 통로는 일반 통로, 짧은 계단은 연결');
+  const r2 = findRoute(ar2, { lat: Q[1].lat, lng: Q[1].lon }, 0, { lat: Q[2].lat, lng: Q[2].lon }, 0);
+  ok(r2 && r2.segments.every((x) => x.level === 0) && !r2.steps.some((x) => x.kind === 'level'), '긴 2층 표기 통로를 걸어도 층 이동 안내 없음');
+  // 예전에 저장한 데이터도 불러올 때 고쳐짐
+  const old = serializeArea(ar2);
+  old.ways.forEach((w) => { w.connector = true; });
+  ok(!deserializeArea(structuredClone(old)).edges[0].connector, '예전 저장 데이터의 긴 통로도 불러올 때 일반 통로로');
+
+  // 계단 없이 1F 길과 B1 통로가 한 점에서 이어진 데이터: 조금 돌아가도 계단 쪽을 택함
+  const R = { 1: P3(0, 200), 2: P3(100, 200), 3: P3(200, 200), 4: P3(100, 195), 5: P3(105, 195) };
+  const W3 = (id, nodes, tags) => ({ type: 'way', id, nodes, tags, geometry: nodes.map((n) => R[n]) });
+  const ar3 = buildArea({ elements: [
+    W3(1, [1, 2], { highway: 'footway' }),
+    W3(2, [2, 3], { highway: 'corridor', level: '-1' }),     // 1F 길 끝에 계단 없이 붙은 B1 통로
+    W3(3, [2, 4], { highway: 'footway' }),
+    W3(4, [4, 5], { highway: 'steps', level: '-1;0' }),
+    W3(5, [5, 3], { highway: 'corridor', level: '-1' }),
+  ] });
+  const r3 = findRoute(ar3, { lat: R[1].lat, lng: R[1].lon }, 0, { lat: R[3].lat, lng: R[3].lon }, -1);
+  ok(r3 && r3.segments.some((x) => x.edge.kind === 'steps'), '계단 없는 층 점프보다 계단 길을 고름');
+}
+
 // 8) 지상 GPS 보폭 학습 (보폭 0.72m로 걸으며 GPS 흔들림·나쁜 값 섞음)
 {
   const { StrideCalibrator, averageStride } = await import('../js/stridecal.js');

@@ -152,10 +152,17 @@ function poiType(t) {
   return '';
 }
 
+const FOOT_OK = ['yes', 'designated', 'permissive', 'official'];
+
 function isWalkable(t) {
   if (t.area === 'yes' && t.highway !== 'pedestrian') return false;
-  if (t.access === 'no' || t.access === 'private') return false;
-  if (t.foot === 'no') return false;
+  if (t.foot === 'no' || t.foot === 'private' || t.foot === 'use_sidepath') return false;
+  // access=no 라도 foot=yes 면 걸을 수 있음
+  if ((t.access === 'no' || t.access === 'private') && !FOOT_OK.includes(t.foot)) return false;
+  if (t.motorroad === 'yes') return false; // 자동차 전용 도로(고가 도로 등)
+  // 선로는 제외 (승강장은 따로 허용)
+  if (t.railway && t.railway !== 'platform' && t.public_transport !== 'platform') return false;
+  if (t.highway === 'service' && ['drive-through', 'emergency_access'].includes(t.service)) return false;
   if (t.highway && WALK_HIGHWAYS.includes(t.highway)) {
     if (t.highway === 'primary' || t.highway === 'secondary') {
       if (t.sidewalk === 'no' || t.sidewalk === 'none') return false;
@@ -165,6 +172,32 @@ function isWalkable(t) {
   if (t.indoor === 'corridor') return true;
   if (t.railway === 'platform' || t.public_transport === 'platform') return true;
   return false;
+}
+
+/** 층이 둘 이상 적힌 길을 '층 연결 통로'로 볼 최대 길이 */
+export const CONNECTOR_MAX_M = 80;
+
+function wayLength(geom) {
+  let d = 0;
+  for (let i = 0; i + 1 < geom.length; i++) d += distance(geom[i], geom[i + 1]);
+  return d;
+}
+
+/**
+ * 예전에 저장한 지역 데이터: 여러 층에 걸친 '긴' 길이 계단처럼 층 연결로 잘못 잡혀 있을 수 있어
+ * 불러올 때 다시 판정함 (계단·에스컬레이터·엘리베이터는 그대로)
+ */
+export function fixConnectors(edges) {
+  const len = new Map();
+  for (const e of edges) {
+    const w = Object.getPrototypeOf(e);
+    if (w === Object.prototype) continue;
+    len.set(w, (len.get(w) || 0) + e.len);
+  }
+  for (const [w, L] of len) {
+    if (w.kind === 'steps' || w.kind === 'escalator' || w.kind === 'elevator') continue;
+    if (w.levels.length > 1 && L > CONNECTOR_MAX_M && !w.ramp) w.connector = false;
+  }
 }
 
 function isClosed(nodes) {
@@ -212,7 +245,8 @@ export function buildArea(json, bbox) {
       const conveying = t.conveying; // yes/forward/backward/reversible
       const isEscalator = isSteps && conveying && conveying !== 'no';
       const isElevatorWay = t.highway === 'elevator';
-      const connector = isSteps || isElevatorWay || levels.length > 1;
+      // 여러 층에 걸친 길: 짧으면 층을 잇는 통로, 길면(예: '0;1' 처럼 층을 두 개 적은 긴 통로) 그냥 통로로 봄
+      const connector = isSteps || isElevatorWay || (levels.length > 1 && (wayLength(geom) <= CONNECTOR_MAX_M || !!t.incline || t.ramp === 'yes'));
       let factor = ROAD_FACTOR[t.highway] || 1;
       let oneway = 0; // 1: 정방향만, -1: 역방향만
       if (isEscalator) {
@@ -238,6 +272,7 @@ export function buildArea(json, bbox) {
         kind: isEscalator ? 'escalator' : isSteps ? 'steps' : isElevatorWay ? 'elevator' : t.highway || 'corridor',
         name: t.name || '',
         indoor: !!(t.indoor || t.tunnel || (guessed === false && levels[0] < 0)),
+        ramp: !!(t.incline || t.ramp === 'yes'),
       };
       for (let i = 0; i + 1 < el.nodes.length; i++) {
         const a = el.nodes[i];
@@ -348,6 +383,7 @@ export function deserializeArea(o) {
     addAdj(e.a, i);
     addAdj(e.b, i);
   }
+  fixConnectors(edges);
   return {
     bbox: o.bbox, fetchedAt: o.fetchedAt, levels: o.levels, stats: o.stats,
     pois: o.pois, shapes: o.shapes,

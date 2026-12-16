@@ -218,7 +218,7 @@ actions.destPoi = (d) => { map.closePopup(); const p = poiById(d.id); if (p) set
 actions.herePoi = (d) => {
   map.closePopup();
   const p = poiById(d.id);
-  if (p) setPosition(p, p.levelGuessed ? S.level : (p.levels.includes(S.level) ? S.level : p.levels[0]), `「${poiLabel(p)}」 앞`);
+  if (p) askHereFloor(poiToDest(p));
 };
 function poiToDest(p) {
   return { name: poiLabel(p), lat: p.lat, lng: p.lng, level: p.levelGuessed ? null : p.levels[0], poiId: p.id, source: 'osm' };
@@ -250,12 +250,19 @@ function drawRoute() {
     }
     if (done.length) L.polyline(done, { color: '#9aa0a6', weight: 6, opacity: 1, interactive: false }).addTo(routeLayer);
   }
-  // 층 이동 지점
+  // 층 이동 지점: 가까이 붙은 것(30m 안)은 한 표지로 합치고, 표지는 점 옆(오른쪽 위)에 두어 목적지 핀을 가리지 않게 함
+  const marks = [];
   for (const st of S.route.steps) {
     if (st.kind !== 'level' || !st.point) continue;
-    const arrow = st.toLevel > st.level ? '▲' : '▼';
-    L.marker([st.point.lat, st.point.lng], {
-      icon: L.divIcon({ className: '', html: `<div class="lvl-icon">${arrow} ${levelName(st.toLevel)}</div>`, iconSize: null, iconAnchor: [20, 10] }),
+    const label = `${st.toLevel > st.level ? '▲' : '▼'} ${levelName(st.toLevel)}`;
+    const near = marks.find((m) => distance(m.p, st.point) < 30);
+    if (near) near.labels.push(label);
+    else marks.push({ p: st.point, labels: [label] });
+  }
+  for (const m of marks) {
+    L.circleMarker([m.p.lat, m.p.lng], { radius: 5, color: '#1a73e8', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false }).addTo(routeLayer);
+    L.marker([m.p.lat, m.p.lng], {
+      icon: L.divIcon({ className: '', html: `<div class="lvl-icon">${m.labels.join(' → ')}</div>`, iconSize: null, iconAnchor: [-8, 26] }),
       interactive: false,
     }).addTo(routeLayer);
   }
@@ -491,8 +498,7 @@ actions.pickResult = (d) => {
   if (d.as === 'dest') setDest(target);
   else {
     closeSheet();
-    setPosition(target, S.chosenLevel ?? target.level ?? S.level, `「${target.name}」 앞`);
-    if (target.level == null) toast(`층을 모르는 장소예요. 지금 층이 ${levelName(S.level)}가 아니면 오른쪽 층 버튼으로 바꿔 주세요`, 4500);
+    askHereFloor(target);
   }
 };
 
@@ -556,10 +562,19 @@ function floorChoices() {
   const lv = (S.area?.levels || [0]).filter((l) => l < 0).sort((a, b) => b - a); // B1, B2, …
   return [...lv, 0];
 }
-function askFloor(next) {
-  const choices = floorChoices();
-  const def = S.chosenLevel != null && choices.includes(S.chosenLevel) ? S.chosenLevel : choices.includes(-1) ? -1 : 0;
-  showBanner(`<b>지금 몇 층에 있나요?</b><div class="row floorPick">${choices.map((l) => `<button class="${l === def ? 'primary' : ''}" data-act="chooseFloor" data-lv="${l}" data-next="${next}">${levelName(l)}</button>`).join('')}</div><div class="row"><button data-act="cancelPick">취소</button></div>`);
+function askFloor(next, { extra = [], def: wanted = null, title = '지금 몇 층에 있나요?' } = {}) {
+  const choices = [...new Set([...extra.filter((l) => l > 0), ...floorChoices()])].sort((a, b) => b - a);
+  const def = wanted != null && choices.includes(wanted) ? wanted
+    : S.chosenLevel != null && choices.includes(S.chosenLevel) ? S.chosenLevel : choices.includes(-1) ? -1 : 0;
+  showBanner(`<b>${esc(title)}</b><div class="row floorPick">${choices.map((l) => `<button class="${l === def ? 'primary' : ''}" data-act="chooseFloor" data-lv="${l}" data-next="${next}">${levelName(l)}</button>`).join('')}</div><div class="row"><button data-act="cancelPick">취소</button></div>`);
+}
+// 검색 결과·장소에서 "지금 여기"를 고른 경우: 그 장소의 층을 그대로 쓰지 않고 지금 서 있는 층을 물음
+// (예: 2층에 프런트가 있는 호텔 '앞'에 서 있으면 실제로는 1F)
+function askHereFloor(target) {
+  S.pendingHere = target;
+  const lv = target.level;
+  const def = lv != null ? (lv < 0 ? lv : 0) : null;
+  askFloor('here', { extra: lv != null ? [lv] : [], def, title: `「${target.name}」 근처, 지금 몇 층에 있나요?` });
 }
 actions.chooseFloor = (d) => {
   const lv = Number(d.lv);
@@ -570,6 +585,14 @@ actions.chooseFloor = (d) => {
   if (d.next === 'photo') {
     hideBanner();
     $('photoInput').click(); // 버튼을 누른 그 순간에 카메라를 열어야 Safari가 허용함
+  } else if (d.next === 'here' && S.pendingHere) {
+    hideBanner();
+    const t = S.pendingHere;
+    S.pendingHere = null;
+    // 그 층 통로 위로 붙임(25m 안). 없으면 장소 좌표 그대로
+    const ne = nearestEdge(S.area, t, lv, { maxDist: 25 });
+    const p = ne && ne.edge.levels.includes(lv) ? { ...t, lat: ne.point.lat, lng: ne.point.lng } : t;
+    setPosition(p, lv, `「${t.name}」 앞`);
   } else {
     S.pick = 'pos';
     showBanner(`<b>${levelName(lv)}</b>에서 지금 서 있는 곳을 지도에서 눌러 주세요. ${levelName(lv)} 통로가 진하게 보여요.<div class="row"><button data-act="cancelPick">취소</button></div>`);
@@ -580,7 +603,7 @@ $('btnPhoto').onclick = () => {
   if (!S.area) { toast('먼저 메뉴 → "이 지역 지도 받기"를 해 주세요'); return; }
   askFloor('photo');
 };
-actions.cancelPick = () => { S.pick = null; hideBanner(); };
+actions.cancelPick = () => { S.pick = null; S.pendingHere = null; hideBanner(); };
 map.on('click', (e) => {
   if (!S.pick) return;
   const p = { lat: e.latlng.lat, lng: e.latlng.lng };
