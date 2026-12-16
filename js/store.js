@@ -1,0 +1,61 @@
+// 설정(localStorage) + 지역 데이터 저장(IndexedDB)
+const SETTINGS_KEY = 'ugnav.settings.v1';
+
+export const DEFAULT_SETTINGS = {
+  googleKey: '',
+  geminiKey: '',
+  geminiModel: 'gemini-2.5-flash',
+  heightCm: 170,
+  strideM: 0, // 0이면 키로 계산
+  sensitivity: 1.0,
+  avoidStairs: false,
+  baseLayer: 'osm', // osm | google
+  autoCalibrateStride: true,
+};
+
+export function loadSettings() {
+  try {
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+export function saveSettings(s) {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+}
+
+const DB_NAME = 'ugnav';
+const STORE = 'areas';
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: 'key' });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function tx(mode, fn) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(STORE, mode);
+    const st = t.objectStore(STORE);
+    const req = fn(st);
+    t.oncomplete = () => resolve(req?.result);
+    t.onerror = () => reject(t.error);
+  });
+}
+
+export const areaStore = {
+  put: (key, name, data) => tx('readwrite', (st) => st.put({ key, name, savedAt: Date.now(), data })),
+  get: (key) => tx('readonly', (st) => st.get(key)),
+  del: (key) => tx('readwrite', (st) => st.delete(key)),
+  list: () => tx('readonly', (st) => st.getAll()),
+};
+
+const LAST_KEY = 'ugnav.lastArea';
+export const lastArea = {
+  get: () => localStorage.getItem(LAST_KEY),
+  set: (k) => localStorage.setItem(LAST_KEY, k),
+};

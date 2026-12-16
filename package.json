@@ -1,0 +1,10 @@
+{
+  "name": "underground-nav",
+  "private": true,
+  "type": "module",
+  "description": "GPS 없이 쓰는 지하상가 길찾기 웹앱 (설치할 의존성 없음)",
+  "scripts": {
+    "test": "node tests/run.js",
+    "serve": "python -m http.server 8000"
+  }
+}

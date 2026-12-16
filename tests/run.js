@@ -1,0 +1,91 @@
+// 경로 계산 자체 시험 (node tests/run.js). 인터넷·의존성 필요 없음.
+import { buildArea, searchPois, serializeArea, deserializeArea } from '../js/osm.js';
+import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize } from '../js/route.js';
+import { offset, distance } from '../js/geo.js';
+
+let fails = 0;
+const ok = (c, msg) => { console.log(`${c ? '✓' : '✗'} ${msg}`); if (!c) fails++; };
+
+// 가상의 2층 구조: 지상(level 0) 길 → 계단 → 지하 1층(B1) 통로, 에스컬레이터(지하→지상 한쪽 방향), 엘리베이터 노드
+const O = { lat: 34.7000, lng: 135.5000 };
+const P = (e, n) => { const a = offset(O, 90, e); const b = offset(a, 0, n); return { lat: b.lat, lon: b.lng }; };
+const N = {
+  1: P(0, 0), 2: P(100, 0), 3: P(200, 0),        // 지상 길
+  4: P(100, -10),                                  // 계단 아래(B1)
+  5: P(100, -20), 6: P(200, -20), 7: P(300, -20),  // B1 통로
+  8: P(300, 0),                                     // 에스컬레이터 위(지상)
+  9: P(200, -40),                                   // 엘리베이터 (B1↔B2)
+  10: P(250, -40),                                  // B2 통로 끝
+};
+const way = (id, nodes, tags) => ({ type: 'way', id, nodes, tags, geometry: nodes.map((n) => N[n]) });
+const json = {
+  elements: [
+    way(100, [1, 2, 3], { highway: 'footway' }),
+    way(101, [2, 4], { highway: 'steps', level: '-1;0' }),
+    way(102, [4, 5, 6, 7], { highway: 'footway', level: '-1', tunnel: 'yes' }),
+    way(103, [7, 8], { highway: 'steps', conveying: 'forward', level: '-1;0' }), // B1→지상만
+    way(104, [6, 9], { highway: 'footway', level: '-1' }),
+    way(105, [9, 10], { highway: 'footway', level: '-2' }),
+    way(106, [8, 3], { highway: 'footway' }),
+    { type: 'node', id: 9, lat: N[9].lat, lon: N[9].lon, tags: { highway: 'elevator', level: '-2;-1' } },
+    { type: 'node', id: 900, ...P(205, -22), tags: { shop: 'bakery', name: 'ベーカリー大阪', 'name:en': 'Bakery Osaka', level: '-1' } },
+    { type: 'node', id: 901, ...P(250, -42), tags: { shop: 'books', name: '本屋', level: '-2' } },
+    { type: 'node', id: 902, ...P(300, 2), tags: { railway: 'subway_entrance', ref: 'A3', name: '梅田駅' } },
+  ],
+};
+
+const area = buildArea(json, { s: 0, w: 0, n: 1, e: 1 });
+ok(area.levels.join(',') === '0,-1,-2', `층 목록 ${area.levels}`);
+ok(area.edges.length === 2 + 1 + 3 + 1 + 1 + 1 + 1, `선분 수 ${area.edges.length}`);
+ok(area.pois.length === 4, `POI 수 ${area.pois.length}`);
+
+const s1 = searchPois(area, 'bakery');
+ok(s1[0]?.poi.name === 'ベーカリー大阪', '영문 이름으로 일본 상호 검색');
+ok(searchPois(area, 'ﾍﾞｰｶﾘｰ')[0]?.poi.id === 'node/900', '반각 가타카나 검색(NFKC)');
+ok(searchPois(area, '出口A3')[0]?.poi.ref === 'A3', '출구 번호 검색');
+
+// 1) 지상 node1 근처 → B1 빵집: 계단으로 내려가야 함
+const start = { lat: N[1].lat, lng: N[1].lon };
+const bakery = area.pois.find((p) => p.id === 'node/900');
+const r1 = findRoute(area, start, 0, bakery, -1);
+ok(!!r1, '경로 1 찾음');
+ok(r1 && r1.steps.some((s) => s.kind === 'level' && s.toLevel === -1 && s.text.includes('계단')), '계단으로 B1 내려가기 안내');
+ok(r1 && Math.abs(r1.total - 215) < 15, `경로 1 길이 ${r1 && Math.round(r1.total)}m (약 215m)`);
+console.log('   ', r1.steps.map((s) => s.text).join(' → '), '|', summarize(r1));
+
+// 2) B1 node7 근처 → 지상 node8: 에스컬레이터 정방향(위로) 사용 가능
+const r2 = findRoute(area, { lat: N[7].lat, lng: N[7].lon }, -1, { lat: N[8].lat, lng: N[8].lon }, 0);
+ok(r2 && r2.steps.some((s) => s.text.includes('에스컬레이터')), '에스컬레이터로 올라가기');
+
+// 3) 지상 node8 → B1 node7: 에스컬레이터는 반대 방향이라 못 탐 → 계단으로 돌아감
+const r3 = findRoute(area, { lat: N[8].lat, lng: N[8].lon }, 0, { lat: N[7].lat, lng: N[7].lon }, -1);
+ok(r3 && !r3.segments.some((s) => s.edge.kind === 'escalator'), '거꾸로 가는 에스컬레이터는 피함');
+ok(r3 && r3.total > 250, `돌아가는 길 ${r3 && Math.round(r3.total)}m`);
+
+// 4) B2 서점까지: 엘리베이터 노드로 층 이동
+const books = area.pois.find((p) => p.id === 'node/901');
+const r4 = findRoute(area, start, 0, books, -2);
+ok(r4 && r4.endLevel === -2, 'B2 도착');
+ok(r4 && r4.segments.some((s) => s.level === -2), 'B2 구간 포함');
+ok(r4 && r4.steps.some((s) => s.text.startsWith('엘리베이터로 B2')), '엘리베이터로 B2 안내');
+console.log('   ', r4.steps.map((s) => s.text).join(' → '));
+
+// 5) 진행거리 ↔ 좌표
+const mid = pointAt(r1, 150);
+const back = projectOnRoute(r1, mid);
+ok(Math.abs(back.s - 150) < 1, `진행거리 왕복 ${back.s.toFixed(1)}`);
+ok(mid.level === -1, `150m 지점은 B1 (${mid.level})`);
+const nx = nextInstruction(r1, 10);
+ok(nx && nx.remaining > 0, `다음 안내: ${nx.text} (${Math.round(nx.remaining)}m)`);
+
+// 6) 계단 피하기
+const r5 = findRoute(area, start, 0, bakery, -1, { avoidStairs: true });
+ok(!!r5, '계단 피하기 옵션에서도 경로(대안 없으면 계단 사용)');
+
+// 7) 직렬화
+const a2 = deserializeArea(JSON.parse(JSON.stringify(serializeArea(area))));
+ok(findRoute(a2, start, 0, bakery, -1)?.total === r1.total, '저장 후 복원해도 같은 경로');
+
+ok(distance(start, bakery) > 0, 'geo');
+console.log(fails ? `\n실패 ${fails}개` : '\n모두 통과');
+process.exit(fails ? 1 : 0);

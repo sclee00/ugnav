@@ -1,0 +1,920 @@
+// 지하길 — 화면과 동작을 묶는 메인 코드
+import { distance, bearing, offset, angleDiff, fmtDist, compassWord, projectToSegment } from './geo.js';
+import { levelName, parseFloorText } from './levels.js';
+import { fetchArea, buildArea, serializeArea, deserializeArea, searchPois, poiLabel, norm } from './osm.js';
+import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge } from './route.js';
+import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
+import { fileToJpegBase64, locateFromPhoto } from './vision.js';
+import * as G from './google.js';
+import { loadSettings, saveSettings, areaStore, lastArea } from './store.js';
+
+/* global L */
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// ───────── 상태 ─────────
+const S = {
+  settings: loadSettings(),
+  area: null, areaKey: null,
+  level: 0, // 지도에 보이는 층
+  pos: null, posLevel: null, posSource: '', posAt: 0,
+  dest: null,
+  route: null, progress: 0, holdAt: null, // holdAt: 층 이동 확인 대기 중인 안내
+  tracking: false, steps: 0,
+  lastFix: null, // {progress, steps} 걸음 보정용
+  pick: null, // 'pos' | 'face' | null
+  wrongWay: 0,
+  wakeLock: null,
+};
+
+// ───────── 지도 ─────────
+const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
+let baseLayer = null;
+const floorLayer = L.layerGroup().addTo(map);
+const poiLayer = L.layerGroup().addTo(map);
+const routeLayer = L.layerGroup().addTo(map);
+const markLayer = L.layerGroup().addTo(map);
+let meMarker = null;
+let destMarker = null;
+
+async function setBaseLayer() {
+  if (baseLayer) map.removeLayer(baseLayer);
+  baseLayer = null;
+  if (S.settings.baseLayer === 'google' && S.settings.googleKey) {
+    try {
+      const sess = await G.createTileSession(S.settings.googleKey);
+      baseLayer = L.tileLayer(sess.url, { maxZoom: 21, maxNativeZoom: 20, attribution: 'Map data © Google' });
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+  if (!baseLayer) {
+    baseLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 21, maxNativeZoom: 19, attribution: '© OpenStreetMap contributors',
+    });
+  }
+  baseLayer.addTo(map);
+  baseLayer.bringToBack();
+}
+
+// ───────── 작은 UI 도구 ─────────
+let toastTimer = null;
+function toast(msg, ms = 2800) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), ms);
+}
+function openSheet(title, html) {
+  $('sheetTitle').textContent = title;
+  $('sheetBody').innerHTML = html;
+  $('sheet').hidden = false;
+  $('sheetBackdrop').hidden = false;
+  return $('sheetBody');
+}
+function closeSheet() {
+  $('sheet').hidden = true;
+  $('sheetBackdrop').hidden = true;
+  $('sheetBody').innerHTML = '';
+}
+$('sheetClose').onclick = closeSheet;
+$('sheetBackdrop').onclick = closeSheet;
+
+function showBanner(html) {
+  const b = $('banner');
+  b.innerHTML = html;
+  b.hidden = false;
+}
+function hideBanner() { $('banner').hidden = true; }
+
+// 버튼 동작은 data-act 로 한 곳에서 처리
+const actions = {};
+function dispatchAct(ev) {
+  const el = ev.target.closest('[data-act]');
+  if (!el) return;
+  const fn = actions[el.dataset.act];
+  if (fn) { ev.preventDefault(); fn(el.dataset, el); }
+}
+document.addEventListener('click', dispatchAct);
+
+// ───────── 층 표시 ─────────
+function renderFloors() {
+  const nav = $('floors');
+  const levels = S.area?.levels || [0];
+  const routeLv = new Set(S.route ? S.route.segments.map((s) => s.level) : []);
+  nav.innerHTML = levels.map((lv) => `<button data-act="floor" data-lv="${lv}" class="${lv === S.level ? 'on' : ''} ${lv === S.posLevel && S.pos ? 'me' : ''} ${routeLv.has(lv) ? 'route' : ''}">${levelName(lv)}</button>`).join('');
+}
+actions.floor = (d) => { S.level = Number(d.lv); redrawAll(); };
+
+function drawFloor() {
+  floorLayer.clearLayers();
+  poiLayer.clearLayers();
+  if (!S.area) return;
+  const a = S.area;
+  const lv = S.level;
+  // 실내 공간 윤곽
+  for (const sh of a.shapes) {
+    if (!sh.levels.includes(lv)) continue;
+    const style = sh.kind === 'room'
+      ? { color: '#9aa0a6', weight: 1, fillColor: '#fef7e0', fillOpacity: 0.6 }
+      : { color: '#bdc1c6', weight: 1, fillColor: '#e8f0fe', fillOpacity: 0.5 };
+    L.polygon(sh.geom, { ...style, interactive: false }).addTo(floorLayer);
+  }
+  // 걷는 길: 이 층은 진하게, 층 연결(계단 등)은 주황
+  const lines = [];
+  const connectors = [];
+  for (const e of a.edges) {
+    if (!e.levels.includes(lv)) continue;
+    const p1 = a.nodes.get(e.a), p2 = a.nodes.get(e.b);
+    (e.connector ? connectors : lines).push([[p1.lat, p1.lng], [p2.lat, p2.lng]]);
+  }
+  if (lines.length) L.polyline(lines, { color: lv < 0 ? '#5f6368' : '#80868b', weight: 4, opacity: 0.55, interactive: false }).addTo(floorLayer);
+  if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: 5, opacity: 0.9, interactive: false }).addTo(floorLayer);
+  // 가게·출구 표시
+  const zoom = map.getZoom();
+  const bounds = map.getBounds().pad(0.3);
+  let n = 0;
+  for (const p of a.pois) {
+    const onLevel = p.levels.includes(lv);
+    if (!onLevel) continue;
+    if (!bounds.contains([p.lat, p.lng])) continue;
+    if (++n > 600) break;
+    const isExit = p.type.includes('출입구') || p.type === '역';
+    const m = L.circleMarker([p.lat, p.lng], {
+      radius: isExit ? 6 : 4, color: '#fff', weight: 1,
+      fillColor: isExit ? '#188038' : p.type.startsWith('shop') ? '#c5221f' : '#1967d2', fillOpacity: 0.9,
+    }).addTo(poiLayer);
+    if (zoom >= 19 || (isExit && zoom >= 17)) {
+      m.bindTooltip(esc(poiLabel(p)), { permanent: true, direction: 'right', className: 'poi-label', offset: [4, 0] });
+    }
+    m.on('click', () => poiPopup(p));
+  }
+}
+map.on('zoomend moveend', () => { if (S.area) drawFloor(); });
+
+function poiPopup(p) {
+  const lv = p.levelGuessed ? '층 정보 없음' : p.levels.map(levelName).join('·');
+  const el = document.createElement('div');
+  // Leaflet 팝업은 클릭이 문서까지 올라가지 않으므로 직접 연결
+  el.addEventListener('click', dispatchAct);
+  el.innerHTML = `<b>${esc(poiLabel(p))}</b><div class="muted">${esc(p.type)} · ${esc(lv)}${p.nameEn && p.nameEn !== p.name ? `<br>${esc(p.nameEn)}` : ''}</div>
+      <div class="btns"><button class="btn primary" data-act="destPoi" data-id="${esc(p.id)}">여기로 길찾기</button>
+      <button class="btn" data-act="herePoi" data-id="${esc(p.id)}">지금 여기 있어요</button></div>`;
+  L.popup().setLatLng([p.lat, p.lng]).setContent(el).openOn(map);
+}
+const poiById = (id) => S.area?.pois.find((p) => p.id === id);
+actions.destPoi = (d) => { map.closePopup(); const p = poiById(d.id); if (p) setDest(poiToDest(p)); };
+actions.herePoi = (d) => {
+  map.closePopup();
+  const p = poiById(d.id);
+  if (p) setPosition(p, p.levelGuessed ? S.level : (p.levels.includes(S.level) ? S.level : p.levels[0]), `「${poiLabel(p)}」 앞`);
+};
+function poiToDest(p) {
+  return { name: poiLabel(p), lat: p.lat, lng: p.lng, level: p.levelGuessed ? null : p.levels[0], poiId: p.id, source: 'osm' };
+}
+
+// ───────── 경로 그리기 ─────────
+function drawRoute() {
+  routeLayer.clearLayers();
+  if (!S.route) return;
+  const lv = S.level;
+  const here = [], other = [];
+  for (const sg of S.route.segments) {
+    const seg = [[sg.from.lat, sg.from.lng], [sg.to.lat, sg.to.lng]];
+    (sg.level === lv || (sg.edge.connector && (sg.toLevel === lv)) ? here : other).push(seg);
+  }
+  if (other.length) L.polyline(other, { color: '#8ab4f8', weight: 5, opacity: 0.7, dashArray: '6 8', interactive: false }).addTo(routeLayer);
+  if (here.length) {
+    L.polyline(here, { color: '#fff', weight: 9, opacity: 0.9, interactive: false }).addTo(routeLayer);
+    L.polyline(here, { color: '#1a73e8', weight: 6, opacity: 1, interactive: false }).addTo(routeLayer);
+  }
+  // 이미 지나온 부분은 회색
+  if (S.progress > 1) {
+    const done = [];
+    for (const sg of S.route.segments) {
+      const s0 = S.route.cum[sg.i];
+      if (s0 >= S.progress || sg.level !== lv) continue;
+      const end = s0 + sg.len <= S.progress ? sg.to : pointAt(S.route, S.progress);
+      done.push([[sg.from.lat, sg.from.lng], [end.lat, end.lng]]);
+    }
+    if (done.length) L.polyline(done, { color: '#9aa0a6', weight: 6, opacity: 1, interactive: false }).addTo(routeLayer);
+  }
+  // 층 이동 지점
+  for (const st of S.route.steps) {
+    if (st.kind !== 'level' || !st.point) continue;
+    const arrow = st.toLevel > st.level ? '▲' : '▼';
+    L.marker([st.point.lat, st.point.lng], {
+      icon: L.divIcon({ className: '', html: `<div class="lvl-icon">${arrow} ${levelName(st.toLevel)}</div>`, iconSize: null, iconAnchor: [20, 10] }),
+      interactive: false,
+    }).addTo(routeLayer);
+  }
+}
+
+function drawMarkers() {
+  if (S.pos) {
+    const h = S.heading?.heading;
+    const html = `<div class="me-icon ${S.posLevel !== S.level ? 'other-floor' : ''}">${h != null ? `<div class="arrow" style="transform:rotate(${Math.round(h)}deg)"></div>` : ''}<div class="dot"></div></div>`;
+    const icon = L.divIcon({ className: '', html, iconSize: [28, 28], iconAnchor: [14, 14] });
+    if (!meMarker) meMarker = L.marker([S.pos.lat, S.pos.lng], { icon, zIndexOffset: 1000, interactive: false }).addTo(markLayer);
+    else { meMarker.setLatLng([S.pos.lat, S.pos.lng]); meMarker.setIcon(icon); }
+  }
+  if (S.dest) {
+    const icon = L.divIcon({ className: '', html: '<div class="dest-icon">📍</div>', iconSize: [30, 30], iconAnchor: [15, 28] });
+    if (!destMarker) destMarker = L.marker([S.dest.lat, S.dest.lng], { icon }).addTo(markLayer).on('click', () => actions.destInfo());
+    else { destMarker.setLatLng([S.dest.lat, S.dest.lng]); }
+  }
+}
+
+function redrawAll() {
+  renderFloors();
+  drawFloor();
+  drawRoute();
+  drawMarkers();
+  updatePanel();
+}
+
+// ───────── 아래 패널 ─────────
+function updatePanel() {
+  const h = S.heading;
+  $('stPos').textContent = S.pos ? `📍 ${S.posSource || '위치 잡힘'}` : '위치 미정 — 간판을 찍거나 지도에서 찍어 주세요';
+  $('stFloor').textContent = S.pos ? `층 ${levelName(S.posLevel)}${S.posLevel !== S.level ? ` (보는 층 ${levelName(S.level)})` : ''}` : `보는 층 ${levelName(S.level)}`;
+  $('stSteps').textContent = `👣 ${S.steps}걸음 · 보폭 ${stride().toFixed(2)}m`;
+  const hd = $('stHeading');
+  if (h && h.heading != null) {
+    const warn = h.interference > 0.35;
+    hd.className = warn ? 'warn' : '';
+    hd.textContent = `🧭 ${compassWord(h.heading)} ${Math.round(h.heading)}°${warn ? ' · 나침반 간섭 큼' : ''}`;
+  } else hd.textContent = '';
+  $('btnDest').disabled = !S.dest;
+  const tb = $('btnTrack');
+  tb.classList.toggle('on', S.tracking);
+  tb.querySelector('span').innerHTML = S.tracking ? '걸음 추적<br>멈추기' : '걸음 추적<br>시작';
+
+  const box = $('instruction');
+  if (S.route) {
+    const nx = S.holdAt || nextInstruction(S.route, S.progress);
+    const remainAll = Math.max(0, S.route.total - S.progress);
+    box.hidden = false;
+    $('instrIcon').textContent = nx.kind === 'level' ? (nx.toLevel > nx.level ? '⬆️' : '⬇️') : nx.kind === 'arrive' ? '🏁' : nx.kind === 'turn' ? (nx.dir > 0 ? '↱' : '↰') : '↑';
+    $('instrText').textContent = S.holdAt ? nx.text : `${fmtDist(nx.remaining)} 뒤 ${nx.text}`;
+    $('instrSub').textContent = `남은 거리 ${fmtDist(remainAll)} · ${summarize(S.route)}`;
+  } else box.hidden = true;
+}
+
+// ───────── 보폭 ─────────
+function stride() {
+  return S.settings.strideM > 0.3 ? S.settings.strideM : strideFromHeight(S.settings.heightCm || 170);
+}
+
+// ───────── 위치 ─────────
+function setPosition(p, level, source) {
+  S.pos = { lat: p.lat, lng: p.lng };
+  S.posLevel = level ?? S.posLevel ?? S.level;
+  S.level = S.posLevel;
+  S.posSource = source;
+  S.posAt = Date.now();
+  S.wrongWay = 0;
+  hideBanner();
+  S.holdAt = null;
+  if (S.route) {
+    const pr = projectOnRoute(S.route, S.pos);
+    if (!pr || pr.dist > 25 || (pr.level !== S.posLevel && pr.dist > 8)) {
+      computeRoute(true);
+    } else {
+      // 걸음 보정: 이전 위치 확인 뒤 걸은 걸음 수와 실제 진행 거리 비교
+      if (S.settings.autoCalibrateStride && S.lastFix && S.steps - S.lastFix.steps >= 20) {
+        const walked = Math.abs(pr.s - S.lastFix.progress);
+        const n = S.steps - S.lastFix.steps;
+        const measured = walked / n;
+        if (measured > 0.4 && measured < 1.0) {
+          S.settings.strideM = Math.round((stride() * 0.5 + measured * 0.5) * 100) / 100;
+          saveSettings(S.settings);
+          toast(`보폭을 ${S.settings.strideM}m로 다시 맞췄어요`);
+        }
+      }
+      S.progress = pr.s;
+    }
+  }
+  S.lastFix = { progress: S.progress, steps: S.steps };
+  map.setView([p.lat, p.lng], Math.max(map.getZoom(), 18));
+  if (!S.route && S.dest) computeRoute();
+  else redrawAll();
+}
+
+// ───────── 목적지·경로 ─────────
+function setDest(d) {
+  closeSheet();
+  // Google 결과처럼 층을 모르면, 이름이 비슷한 가까운 OSM 장소에서 층을 빌려 옴
+  if (d.level == null && S.area) {
+    let best = null;
+    for (const p of S.area.pois) {
+      if (p.levelGuessed) continue;
+      const dd = distance(d, p);
+      if (dd > 60) continue;
+      const sim = d.name && [p.name, p.nameJa, p.nameEn, p.nameKo, p.brand].some((n) => n && (norm(n).includes(norm(d.name)) || norm(d.name).includes(norm(n))));
+      const sc = dd - (sim ? 100 : 0);
+      if (!best || sc < best.sc) best = { p, sc, sim };
+    }
+    if (best?.sim) { d.level = best.p.levels[0]; d.levelFrom = `「${poiLabel(best.p)}」의 층`; }
+  }
+  S.dest = d;
+  if (destMarker) { markLayer.removeLayer(destMarker); destMarker = null; }
+  if (S.pos) computeRoute();
+  else {
+    map.setView([d.lat, d.lng], 18);
+    if (d.level != null) S.level = d.level;
+    toast('목적지를 정했어요. 이제 간판을 찍거나 지도에서 지금 위치를 찍어 주세요', 4000);
+    redrawAll();
+  }
+}
+
+function computeRoute(silent = false) {
+  if (!S.dest || !S.pos) return;
+  if (!S.area) { toast('먼저 메뉴에서 "이 지역 지도 받기"를 해 주세요'); return; }
+  const r = findRoute(S.area, S.pos, S.posLevel, S.dest, S.dest.level, { avoidStairs: S.settings.avoidStairs });
+  if (!r) {
+    S.route = null;
+    toast('이 지역 지도 데이터로는 경로를 찾지 못했어요. 지도 범위를 넓혀 다시 받거나, 구글 지도 링크를 써 주세요', 5000);
+    redrawAll();
+    return;
+  }
+  S.route = r;
+  S.progress = 0;
+  S.holdAt = null;
+  S.lastFix = { progress: 0, steps: S.steps };
+  if (!silent) {
+    const b = L.latLngBounds(r.points.map((p) => [p.lat, p.lng]));
+    map.fitBounds(b, { paddingTopLeft: [20, 80], paddingBottomRight: [60, 220] });
+    toast(`경로: ${summarize(r)}${S.dest.level == null ? ' · 목적지 층은 추정' : ''}`, 4000);
+  } else toast('경로를 다시 계산했어요');
+  redrawAll();
+}
+
+// ───────── 검색 ─────────
+$('searchForm').onsubmit = (e) => {
+  e.preventDefault();
+  $('searchInput').blur();
+  const q = $('searchInput').value.trim();
+  if (q) runSearch(q, 'dest');
+};
+
+async function runSearch(q, purpose) {
+  const near = S.pos || (() => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; })();
+  const title = purpose === 'dest' ? `"${q}" 목적지 검색` : `"${q}" — 지금 이 근처인가요?`;
+  const body = openSheet(title, `<ul class="list" id="resOsm"></ul><div id="resGoogle"><p class="muted"><span class="spinner"></span>Google에서 찾는 중…</p></div>`);
+  const osm = S.area ? searchPois(S.area, q, near, 20) : [];
+  body.querySelector('#resOsm').innerHTML = osm.length
+    ? osm.map(({ poi, dist }) => resultItem({
+      name: poiLabel(poi), sub: `${poi.type} · ${poi.levelGuessed ? '층?' : poi.levels.map(levelName).join('·')} · ${fmtDist(dist)}`,
+      badge: '층 지도', act: purpose, id: poi.id, src: 'osm',
+    })).join('')
+    : `<li class="muted">${S.area ? '받아 둔 지도 데이터에는 없어요.' : '받아 둔 지도 데이터가 없어요 (메뉴 → 이 지역 지도 받기).'}</li>`;
+  const gbox = body.querySelector('#resGoogle');
+  if (!S.settings.googleKey) { gbox.innerHTML = '<p class="muted">Google 장소 검색을 쓰려면 메뉴 → 설정에서 Google API 키를 넣어 주세요.</p>'; return; }
+  try {
+    const list = await G.searchPlaces(S.settings.googleKey, q, near);
+    S.googleResults = list;
+    if (!$('sheet').hidden && gbox.isConnected) {
+      gbox.innerHTML = list.length ? `<ul class="list">${list.map((p, i) => resultItem({
+        name: p.name, sub: `${p.address || ''}${p.dist != null ? ` · ${fmtDist(p.dist)}` : ''}`, badge: 'Google', act: purpose, id: String(i), src: 'google', g: true,
+      })).join('')}</ul>` : '<p class="muted">Google 결과 없음</p>';
+    }
+  } catch (e) {
+    if (gbox.isConnected) gbox.innerHTML = `<p class="muted">Google 검색 실패: ${esc(e.message)}</p>`;
+  }
+}
+function resultItem({ name, sub, badge, act, id, src, g }) {
+  const btns = act === 'dest'
+    ? `<button class="btn primary" data-act="pickResult" data-src="${src}" data-id="${esc(id)}" data-as="dest">목적지로</button>
+       <button class="btn" data-act="pickResult" data-src="${src}" data-id="${esc(id)}" data-as="pos">지금 여기</button>`
+    : `<button class="btn primary" data-act="pickResult" data-src="${src}" data-id="${esc(id)}" data-as="pos">여기가 지금 위치</button>
+       <button class="btn" data-act="pickResult" data-src="${src}" data-id="${esc(id)}" data-as="dest">목적지로</button>`;
+  return `<li><div class="t">${esc(name)}<span class="badge ${g ? 'g' : ''}">${badge}</span></div><div class="s">${esc(sub)}</div><div class="btns">${btns}</div></li>`;
+}
+actions.pickResult = (d) => {
+  let target;
+  if (d.src === 'osm') {
+    const p = poiById(d.id);
+    if (!p) return;
+    target = poiToDest(p);
+  } else {
+    const g = S.googleResults?.[Number(d.id)];
+    if (!g) return;
+    target = { name: g.name, lat: g.lat, lng: g.lng, level: null, placeId: g.placeId, photos: g.photos, mapsUrl: g.mapsUrl, source: 'google' };
+  }
+  if (d.as === 'dest') setDest(target);
+  else {
+    closeSheet();
+    setPosition(target, target.level ?? S.level, `「${target.name}」 앞`);
+    if (target.level == null) toast(`층을 모르는 장소예요. 지금 층이 ${levelName(S.level)}가 아니면 오른쪽 층 버튼으로 바꿔 주세요`, 4500);
+  }
+};
+
+// ───────── 사진으로 위치 잡기 ─────────
+$('photoInput').onchange = async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  if (!S.area) { toast('먼저 메뉴 → "이 지역 지도 받기"를 해 주세요'); return; }
+  const { base64, dataUrl } = await fileToJpegBase64(file);
+  const body = openSheet('간판으로 위치 잡기', `<img class="photoPreview" src="${dataUrl}" alt="찍은 사진"><div id="visionOut"><p><span class="spinner"></span>사진 속 간판·안내판을 읽는 중…</p></div>`);
+  const out = body.querySelector('#visionOut');
+  if (!S.settings.geminiKey) {
+    out.innerHTML = `<p class="muted">Gemini API 키가 없어 사진을 자동으로 읽을 수 없어요. 보이는 간판 이름을 입력해 주세요.</p>${signInputHtml()}`;
+    return;
+  }
+  try {
+    const near = S.pos || (() => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; })();
+    const r = await locateFromPhoto({ apiKey: S.settings.geminiKey, model: S.settings.geminiModel, base64, area: S.area, near, level: S.pos ? S.posLevel : null });
+    S.vision = r;
+    const floor = parseFloorText(r.floorHint);
+    const chips = [...new Set([...r.visibleText, ...r.exitNumbers])].slice(0, 20);
+    out.innerHTML = `
+      ${r.scene ? `<p>${esc(r.scene)}</p>` : ''}
+      ${floor != null ? `<p>사진에서 읽은 층: <b>${levelName(floor)}</b></p>` : ''}
+      ${r.matches.length ? `<ul class="list">${r.matches.slice(0, 6).map((m, i) => `
+        <li><div class="t">${esc(poiLabel(m.poi))}<span class="badge">${Math.round(m.confidence * 100)}%</span></div>
+        <div class="s">${esc(m.poi.type)} · ${m.poi.levelGuessed ? '층?' : m.poi.levels.map(levelName).join('·')} · ${esc(m.reason)}</div>
+        <div class="btns"><button class="btn primary" data-act="visionPick" data-i="${i}">여기 맞아요</button></div></li>`).join('')}</ul>`
+        : '<p class="muted">받아 둔 지도 데이터에서 맞는 곳을 찾지 못했어요. 아래 글자를 눌러 다시 찾아 보세요.</p>'}
+      ${chips.length ? `<p class="muted">사진에서 읽은 글자 (누르면 검색)</p><div class="chips">${chips.map((t) => `<button class="chip" data-act="chipSearch" data-q="${esc(t)}">${esc(t)}</button>`).join('')}</div>` : ''}
+      ${signInputHtml()}`;
+  } catch (err) {
+    out.innerHTML = `<p class="muted">사진 읽기 실패: ${esc(err.message)}</p>${signInputHtml()}`;
+  }
+};
+function signInputHtml() {
+  return `<form class="form" id="signForm"><label>보이는 간판·출구 이름 직접 입력</label><input type="text" id="signText" placeholder="예: 出口 A3, ユニクロ, 스타벅스"><div class="btns" style="margin-top:8px"><button class="btn primary" type="submit">찾기</button></div></form>`;
+}
+document.addEventListener('submit', (e) => {
+  if (e.target.id === 'signForm') {
+    e.preventDefault();
+    const q = e.target.querySelector('#signText').value.trim();
+    if (q) runSearch(q, 'pos');
+  }
+});
+actions.chipSearch = (d) => runSearch(d.q, 'pos');
+actions.visionPick = (d) => {
+  const m = S.vision?.matches[Number(d.i)];
+  if (!m) return;
+  closeSheet();
+  const fl = parseFloorText(S.vision.floorHint);
+  const lv = !m.poi.levelGuessed ? (fl != null && m.poi.levels.includes(fl) ? fl : m.poi.levels[0]) : (fl ?? S.level);
+  setPosition(m.poi, lv, `「${poiLabel(m.poi)}」 간판 근처`);
+};
+
+// ───────── 지도에서 위치·방향 찍기 ─────────
+$('btnPick').onclick = () => {
+  S.pick = 'pos';
+  showBanner(`지금 서 있는 곳을 지도에서 눌러 주세요. 층은 <b>${levelName(S.level)}</b>로 잡혀요 (다르면 오른쪽 층 버튼을 먼저 바꿔 주세요).<div class="row"><button data-act="cancelPick">취소</button></div>`);
+};
+actions.cancelPick = () => { S.pick = null; hideBanner(); };
+map.on('click', (e) => {
+  if (!S.pick) return;
+  const p = { lat: e.latlng.lat, lng: e.latlng.lng };
+  if (S.pick === 'pos') {
+    S.pick = null;
+    // 가까운 길 위로 살짝 붙임
+    let q = p;
+    if (S.area) { const ne = nearestEdge(S.area, p, S.level, { maxDist: 15 }); if (ne && ne.edge.levels.includes(S.level)) q = ne.point; }
+    setPosition(q, S.level, '지도에서 찍은 위치');
+  } else if (S.pick === 'face') {
+    S.pick = null;
+    hideBanner();
+    const b = bearing(S.pos, p);
+    if (S.heading?.calibrate(b, '지도에서 찍은 방향')) toast(`방향을 ${compassWord(b)}(${Math.round(b)}°)으로 맞췄어요`);
+    else toast('방향 센서가 아직 켜지지 않았어요. 먼저 "걸음 추적 시작"을 눌러 주세요');
+    updatePanel();
+  }
+});
+
+// ───────── 방향 맞추기 ─────────
+$('btnHeading').onclick = () => {
+  const h = S.heading;
+  const compassOk = h?.compassReliable;
+  openSheet('방향 맞추기', `
+    <p class="muted">지하에서는 철골·전기 설비 때문에 나침반이 자주 틀립니다. 이 앱은 휴대폰 자이로(회전 센서)로 방향 변화를 따라가고, 아래 방법 중 하나로 기준을 맞춥니다. 경로를 따라 걸을 때는 통로 방향으로 조금씩 저절로 맞춰져요.</p>
+    <ul class="list">
+      <li><div class="t">바라보는 곳을 지도에서 찍기 (추천)</div><div class="s">휴대폰을 몸 앞쪽으로 들고, 눈앞에 보이는 통로 끝이나 가게를 지도에서 누르세요.</div>
+        <div class="btns"><button class="btn primary" data-act="faceMap" ${S.pos ? '' : 'disabled'}>지도에서 찍기</button></div></li>
+      <li><div class="t">나침반 값 쓰기</div><div class="s">${h?.compass != null ? `지금 나침반 ${Math.round(h.compass)}° · ${compassOk ? '간섭 적음' : '<b style="color:#d93025">간섭 의심</b>'}` : '나침반 값 없음 (걸음 추적을 먼저 시작)'}</div>
+        <div class="btns"><button class="btn" data-act="faceCompass" ${h?.compass != null ? '' : 'disabled'}>나침반으로 맞추기</button></div></li>
+      <li><div class="t">경로 방향 쓰기</div><div class="s">지금 경로가 가리키는 통로 방향을 보고 서 있을 때.</div>
+        <div class="btns"><button class="btn" data-act="faceRoute" ${S.route ? '' : 'disabled'}>경로 방향으로 맞추기</button></div></li>
+    </ul>
+    <p class="muted">현재 기준: ${esc(h?.calibratedBy || '없음')}</p>`);
+};
+actions.faceMap = () => {
+  if (!S.tracking) { toast('먼저 "걸음 추적 시작"을 눌러 센서를 켜 주세요'); return; }
+  closeSheet();
+  S.pick = 'face';
+  showBanner('휴대폰이 향한 쪽의 지점(통로 끝, 가게 등)을 지도에서 눌러 주세요.<div class="row"><button data-act="cancelPick">취소</button></div>');
+};
+actions.faceCompass = () => { closeSheet(); if (S.heading?.calibrateFromCompass()) toast('나침반 값으로 맞췄어요'); updatePanel(); };
+actions.faceRoute = () => {
+  closeSheet();
+  const pt = pointAt(S.route, S.progress);
+  if (S.heading?.calibrate(pt.bearing, '경로 방향')) toast(`경로 방향(${compassWord(pt.bearing)})으로 맞췄어요`);
+  else toast('먼저 "걸음 추적 시작"을 눌러 주세요');
+  updatePanel();
+};
+
+// ───────── 걸음 추적 ─────────
+$('btnTrack').onclick = async () => {
+  if (S.tracking) return stopTracking();
+  const perm = await requestSensorPermission();
+  if (!perm.ok) {
+    toast('동작·방향 센서 권한이 필요해요. Safari 설정에서 "동작 및 방향 접근"을 허용해 주세요', 5000);
+    return;
+  }
+  if (!S.heading) S.heading = new HeadingTracker({ onChange: throttle(() => { drawMarkers(); updatePanel(); }, 250) });
+  if (!S.stepper) S.stepper = new StepDetector({ sensitivity: S.settings.sensitivity, onStep: onStep });
+  S.stepper.sensitivity = S.settings.sensitivity;
+  S.heading.start();
+  S.stepper.start();
+  S.tracking = true;
+  try { S.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 지원 안 함 */ }
+  toast(S.route ? '경로를 따라 걸으면 걸음 수로 위치가 움직여요' : '걸음 수와 방향으로 위치를 추정해요');
+  updatePanel();
+};
+function stopTracking() {
+  S.heading?.stop();
+  S.stepper?.stop();
+  S.tracking = false;
+  S.wakeLock?.release?.();
+  S.wakeLock = null;
+  updatePanel();
+}
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && S.tracking && !S.wakeLock) {
+    try { S.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 무시 */ }
+  }
+});
+
+function onStep() {
+  S.steps++;
+  if (!S.pos) { updatePanel(); return; }
+  const st = stride();
+  if (S.route) stepAlongRoute(st);
+  else stepFree(st);
+  drawMarkers();
+  updatePanel();
+  if (S.route && S.steps % 3 === 0) drawRoute();
+}
+
+// 경로 모드: 걸음 수만큼 경로를 따라 앞으로 (나침반이 틀려도 괜찮음)
+function stepAlongRoute(st) {
+  const r = S.route;
+  if (S.holdAt) return; // 층 이동 확인 대기
+  const before = S.progress;
+  S.progress = Math.min(r.total, S.progress + st);
+  // 층 이동 지점에 닿으면 멈추고 확인
+  const lvStep = r.steps.find((x) => x.kind === 'level' && x.at > before - 0.01 && x.at <= S.progress);
+  if (lvStep) {
+    S.progress = lvStep.at;
+    S.holdAt = lvStep;
+    showBanner(`<b>${esc(lvStep.text)}</b><br>다 이동했으면 알려 주세요.<div class="row"><button class="primary" data-act="levelDone">${levelName(lvStep.toLevel)} 도착</button><button data-act="levelNotYet">아직</button></div>`);
+  }
+  const pt = pointAt(r, S.progress);
+  S.pos = { lat: pt.lat, lng: pt.lng };
+  if (!S.holdAt && pt.level !== S.posLevel) S.posLevel = pt.level;
+  S.posSource = '걸음 수로 추정';
+  if (S.posLevel !== S.level && !S.holdAt) {
+    S.level = S.posLevel;
+    renderFloors();
+    drawFloor();
+    drawRoute();
+  }
+  // 방향 확인: 통로와 비슷하면 자이로 기준을 살짝 맞추고, 반대면 경고
+  const h = S.heading?.heading;
+  if (h != null && pt.bearing != null) {
+    const diff = Math.abs(angleDiff(h, pt.bearing));
+    if (diff < 30) { S.heading.nudge(pt.bearing, 0.08); S.wrongWay = 0; }
+    else if (diff > 110) S.wrongWay++;
+    else S.wrongWay = Math.max(0, S.wrongWay - 1);
+    if (S.wrongWay === 8 && !S.holdAt) {
+      showBanner('경로와 다른 쪽으로 걷는 것 같아요. 휴대폰을 몸 앞쪽으로 들고 있는지 확인하고, 헷갈리면 간판을 찍어 위치를 다시 잡아 주세요.<div class="row"><button data-act="hideBanner">닫기</button></div>');
+    }
+  }
+  if (S.progress >= r.total - 3 && before < r.total - 3) {
+    showBanner(`🏁 <b>${esc(S.dest?.name || '목적지')}</b> 근처에 도착했어요.<div class="row"><button class="primary" data-act="destInfo">사진·360°로 확인</button><button data-act="hideBanner">닫기</button></div>`);
+  }
+}
+actions.hideBanner = () => hideBanner();
+actions.levelDone = () => {
+  const st = S.holdAt;
+  hideBanner();
+  if (!st) return;
+  const r = S.route;
+  // 층 이동 구간이 끝나는 지점으로 건너뜀
+  let i = r.segments.findIndex((sg) => r.cum[sg.i] >= st.at - 0.01);
+  if (i < 0) i = 0;
+  while (i < r.segments.length && (r.segments[i].edge.connector || r.segments[i].level !== st.toLevel)) i++;
+  S.progress = i < r.segments.length ? r.cum[i] : r.total;
+  S.holdAt = null;
+  const pt = pointAt(r, S.progress);
+  S.pos = { lat: pt.lat, lng: pt.lng };
+  S.posLevel = st.toLevel;
+  S.level = st.toLevel;
+  S.lastFix = { progress: S.progress, steps: S.steps };
+  redrawAll();
+};
+actions.levelNotYet = () => {
+  hideBanner();
+  // 계속 기다림: 배너를 다시 띄울 수 있게 작은 안내만
+  toast('층 이동을 마치면 아래 안내를 눌러 확인해 주세요');
+};
+$('instruction').onclick = () => {
+  if (S.holdAt) {
+    showBanner(`<b>${esc(S.holdAt.text)}</b><div class="row"><button class="primary" data-act="levelDone">${levelName(S.holdAt.toLevel)} 도착</button><button data-act="levelNotYet">아직</button></div>`);
+  } else if (S.route) {
+    openSheet('경로 안내', `<ul class="list">${S.route.steps.map((st) => `<li><div class="t">${esc(st.text)}</div><div class="s">${fmtDist(st.at)} 지점 · ${levelName(st.level)}</div></li>`).join('')}</ul>
+      <div class="btns"><button class="btn" data-act="reroute">지금 위치에서 다시 계산</button><button class="btn danger" data-act="clearRoute">안내 끝내기</button></div>`);
+  }
+};
+actions.reroute = () => { closeSheet(); computeRoute(); };
+actions.clearRoute = () => { closeSheet(); S.route = null; S.holdAt = null; hideBanner(); redrawAll(); };
+
+// 자유 모드: 방향 + 보폭으로 이동하고 가까운 통로에 붙임
+let warnedNoHeading = false;
+function stepFree(st) {
+  const h = S.heading?.heading;
+  if (h == null) {
+    if (!warnedNoHeading) { toast('방향을 알 수 없어 걸음 수만 세고 있어요. 🧭 방향 맞추기를 해 주세요'); warnedNoHeading = true; }
+    return;
+  }
+  let p = offset(S.pos, h, st);
+  if (S.area) {
+    const ne = nearestEdge(S.area, p, S.posLevel, { maxDist: 10 });
+    if (ne && ne.edge.levels.includes(S.posLevel)) {
+      // 통로 방향으로 붙이고, 통로 방향에 맞춰 자이로 기준을 살짝 보정
+      const a = S.area.nodes.get(ne.edge.a), b = S.area.nodes.get(ne.edge.b);
+      const eb = bearing(a, b);
+      const along = Math.abs(angleDiff(h, eb)) < 90 ? eb : (eb + 180) % 360;
+      if (Math.abs(angleDiff(h, along)) < 25) S.heading.nudge(along, 0.05);
+      p = { lat: p.lat * 0.4 + ne.point.lat * 0.6, lng: p.lng * 0.4 + ne.point.lng * 0.6 };
+    }
+  }
+  S.pos = p;
+  S.posSource = '걸음·방향으로 추정';
+}
+
+// ───────── 목적지 사진·360° ─────────
+$('btnDest').onclick = () => actions.destInfo();
+actions.destInfo = async () => {
+  hideBanner();
+  const d = S.dest;
+  if (!d) return;
+  const gm = G.googleMapsLink(d);
+  const body = openSheet(d.name || '목적지', `
+    <p class="muted">${d.level != null ? `층: ${levelName(d.level)}${d.levelFrom ? ` (${esc(d.levelFrom)})` : ''}` : '층 정보 없음'}${S.pos ? ` · 직선거리 ${fmtDist(distance(S.pos, d))}` : ''}</p>
+    <div class="btns" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+      <a class="btn" href="${esc(gm)}" target="_blank" rel="noopener">구글 지도에서 열기</a>
+      ${S.pos ? `<a class="btn" href="${esc(G.googleDirectionsLink(S.pos, d))}" target="_blank" rel="noopener">구글 길찾기</a>` : ''}
+    </div>
+    <h3 style="font-size:15px;margin:8px 0">사진</h3><div id="destPhotos"><p class="muted"><span class="spinner"></span>불러오는 중…</p></div>
+    <h3 style="font-size:15px;margin:14px 0 4px">목적지에 서서 360° 둘러보기</h3><div id="panoInfo" class="muted"><span class="spinner"></span>가까운 360° 사진을 찾는 중…</div><div id="pano"></div>`);
+  const key = S.settings.googleKey;
+  if (!key) {
+    body.querySelector('#destPhotos').innerHTML = '<p class="muted">사진과 360° 보기는 Google API 키가 필요해요 (메뉴 → 설정). 위의 "구글 지도에서 열기"로도 볼 수 있어요.</p>';
+    body.querySelector('#panoInfo').textContent = '';
+    body.querySelector('#pano').remove();
+    return;
+  }
+  // 사진
+  (async () => {
+    try {
+      let place = d.placeId ? d : null;
+      if (!place) {
+        place = await G.placeAt(key, d, d.name);
+        if (place && place.dist > 80) place = null;
+      }
+      const photos = place ? await G.placePhotos(key, place) : [];
+      const box = body.querySelector('#destPhotos');
+      if (!box?.isConnected) return;
+      box.innerHTML = photos.length
+        ? `<div class="photos">${photos.map((p) => `<figure><img src="${esc(p.url)}" loading="lazy" alt=""><figcaption>${p.credit ? `사진: ${esc(p.credit)}` : ''}</figcaption></figure>`).join('')}</div>`
+        : '<p class="muted">Google에 등록된 사진을 찾지 못했어요.</p>';
+    } catch (e) {
+      const box = body.querySelector('#destPhotos');
+      if (box?.isConnected) box.innerHTML = `<p class="muted">사진을 불러오지 못했어요: ${esc(e.message)}</p>`;
+    }
+  })();
+  // 360°
+  try {
+    const pano = await G.findPanorama(key, d);
+    const info = body.querySelector('#panoInfo');
+    if (!info?.isConnected) return;
+    if (!pano) {
+      info.textContent = '근처에 360° 사진이 없어요. 지하는 Google 거리뷰가 없는 곳이 많아요.';
+      body.querySelector('#pano').remove();
+      return;
+    }
+    info.innerHTML = `${pano.dist < 15 ? '목적지 바로 앞' : `목적지에서 ${fmtDist(pano.dist)} 떨어진 곳`}의 360° 사진${pano.description ? ` · ${esc(pano.description)}` : ''}. 손가락으로 돌려 보세요${pano.dist >= 15 ? ' (처음 화면은 목적지 쪽을 향해요)' : ''}.`;
+    await G.showPanorama(key, body.querySelector('#pano'), pano);
+  } catch (e) {
+    const info = body.querySelector('#panoInfo');
+    if (info?.isConnected) info.textContent = `360° 사진을 불러오지 못했어요: ${e.message}`;
+  }
+};
+
+// ───────── 지역 지도 받기 ─────────
+function bboxFromMap() {
+  const b = map.getBounds();
+  return { s: b.getSouth(), w: b.getWest(), n: b.getNorth(), e: b.getEast() };
+}
+function areaKeyOf(b) {
+  return [b.s, b.w, b.n, b.e].map((x) => x.toFixed(4)).join(',');
+}
+async function downloadArea() {
+  const b = bboxFromMap();
+  const diag = distance({ lat: b.s, lng: b.w }, { lat: b.n, lng: b.e });
+  if (diag > 2500) { toast('범위가 너무 넓어요. 지도를 조금 확대해서 다시 눌러 주세요 (대각선 2.5km 이하)'); return; }
+  if (diag < 150) { toast('범위가 너무 좁아요. 조금 축소해 주세요'); return; }
+  const body = openSheet('이 지역 지도 받기', '<p><span class="spinner"></span>OpenStreetMap에서 통로·층·가게 정보를 받는 중… (20~60초)</p>');
+  try {
+    const json = await fetchArea(b);
+    const area = buildArea(json, b);
+    const st = area.pois.filter((p) => p.type === '역');
+    const center = map.getCenter();
+    const nearSt = st.sort((x, y) => distance(center, x) - distance(center, y))[0];
+    const name = nearSt ? `${poiLabel(nearSt)} 주변` : `지역 ${center.lat.toFixed(3)}, ${center.lng.toFixed(3)}`;
+    const key = areaKeyOf(b);
+    await areaStore.put(key, name, serializeArea(area));
+    lastArea.set(key);
+    useArea(area, key);
+    const underground = area.levels.filter((l) => l < 0);
+    body.innerHTML = `<p><b>${esc(name)}</b> 저장 완료 (오프라인에서도 사용 가능)</p>
+      <p class="muted">통로 ${area.stats.edges}구간 · 장소 ${area.stats.pois}곳 · 층 ${area.levels.map(levelName).join(', ')}</p>
+      ${underground.length ? '' : '<p class="muted">⚠️ 이 범위에는 지하층 정보가 거의 없어요. 지하상가가 OpenStreetMap에 그려져 있지 않을 수 있어요.</p>'}`;
+  } catch (e) {
+    body.innerHTML = `<p>받지 못했어요: ${esc(e.message)}</p><p class="muted">지하에서는 인터넷이 약할 수 있어요. 지상에서 미리 받아 두세요.</p>`;
+  }
+}
+function useArea(area, key) {
+  S.area = area;
+  S.areaKey = key;
+  if (!area.levels.includes(S.level)) S.level = area.levels.includes(-1) ? -1 : area.levels[0];
+  if (S.dest && S.pos) computeRoute(true);
+  redrawAll();
+}
+async function showAreas() {
+  const list = (await areaStore.list()).sort((a, b) => b.savedAt - a.savedAt);
+  openSheet('받아 둔 지역', list.length ? `<ul class="list">${list.map((a) => `<li><div class="t">${esc(a.name)}${a.key === S.areaKey ? '<span class="badge">사용 중</span>' : ''}</div>
+    <div class="s">${new Date(a.savedAt).toLocaleString('ko-KR')} · 장소 ${a.data.stats?.pois ?? '?'}곳</div>
+    <div class="btns"><button class="btn primary" data-act="loadArea" data-key="${esc(a.key)}">불러오기</button><button class="btn danger" data-act="delArea" data-key="${esc(a.key)}">삭제</button></div></li>`).join('')}</ul>`
+    : '<p class="muted">아직 받은 지역이 없어요.</p>');
+}
+actions.loadArea = async (d) => {
+  const rec = await areaStore.get(d.key);
+  if (!rec) return;
+  closeSheet();
+  const area = deserializeArea(rec.data);
+  lastArea.set(d.key);
+  useArea(area, d.key);
+  const b = area.bbox;
+  map.fitBounds([[b.s, b.w], [b.n, b.e]]);
+};
+actions.delArea = async (d) => {
+  if (!confirm('이 지역 데이터를 지울까요?')) return;
+  await areaStore.del(d.key);
+  if (d.key === S.areaKey) { S.area = null; S.areaKey = null; redrawAll(); }
+  showAreas();
+};
+
+// ───────── 메뉴·설정 ─────────
+const PLACES = [
+  ['우메다 (梅田) 지하상가', 34.7025, 135.4980],
+  ['난바 (難波) 난바워크', 34.6662, 135.5020],
+  ['신사이바시 크리스타 나가호리', 34.6738, 135.5008],
+  ['텐노지 (天王寺) 아베치카', 34.6462, 135.5140],
+  ['교토역 포르타', 34.9856, 135.7590],
+  ['도쿄역 야에스 지하가', 35.6805, 139.7695],
+  ['신주쿠역 지하', 35.6905, 139.7000],
+];
+$('btnMenu').onclick = () => {
+  openSheet('메뉴', `
+    <ul class="list">
+      <li><div class="t">이 지역 지도 받기</div><div class="s">지금 화면 범위의 통로·층·가게 정보를 받아 저장해요. 지하로 내려가기 전에 지상에서 해 두세요.</div>
+        <div class="btns"><button class="btn primary" data-act="download">지금 화면 받기</button><button class="btn" data-act="areas">받아 둔 지역</button></div></li>
+      <li><div class="t">지도 이동</div><div class="chips">${PLACES.map((p, i) => `<button class="chip" data-act="jump" data-i="${i}">${esc(p[0])}</button>`).join('')}</div></li>
+      <li><div class="t">지상에서 GPS로 시작 (선택)</div><div class="s">밖에 있을 때만 쓸모 있어요. 지하에서는 간판 사진이나 지도 찍기를 쓰세요.</div>
+        <div class="btns"><button class="btn" data-act="gps">GPS로 한 번 위치 잡기</button></div></li>
+      <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
+    </ul>
+    <p class="muted">지도 데이터 © OpenStreetMap 기여자 · 사진/360° © Google 및 촬영자</p>`);
+};
+actions.download = () => { closeSheet(); setTimeout(downloadArea, 50); };
+actions.areas = () => showAreas();
+actions.jump = (d) => { const p = PLACES[Number(d.i)]; closeSheet(); map.setView([p[1], p[2]], 17); toast('지도를 옮겼어요. 메뉴 → "지금 화면 받기"로 이 지역 데이터를 받아 주세요', 4000); };
+actions.gps = () => {
+  closeSheet();
+  if (!navigator.geolocation) { toast('이 기기에서는 GPS를 쓸 수 없어요'); return; }
+  toast('GPS 위치를 찾는 중…');
+  navigator.geolocation.getCurrentPosition(
+    (p) => {
+      setPosition({ lat: p.coords.latitude, lng: p.coords.longitude }, 0, `GPS (±${Math.round(p.coords.accuracy)}m)`);
+    },
+    (e) => toast(`GPS 실패: ${e.message}`),
+    { enableHighAccuracy: true, timeout: 15000 },
+  );
+};
+actions.settings = () => {
+  const s = S.settings;
+  openSheet('설정', `<form class="form" id="settingsForm">
+    <label>Google API 키 (장소 검색·사진·360°·구글 배경지도)</label>
+    <input type="password" name="googleKey" value="${esc(s.googleKey)}" autocomplete="off" placeholder="AIza…">
+    <div class="help">Google Cloud에서 Maps JavaScript API, Places API (New), (선택) Map Tiles API를 켜고 만든 키. README 참고.</div>
+    <label>Gemini API 키 (간판 사진 읽기)</label>
+    <input type="password" name="geminiKey" value="${esc(s.geminiKey)}" autocomplete="off" placeholder="AIza…">
+    <div class="help">Google AI Studio에서 무료로 만들 수 있어요.</div>
+    <label>Gemini 모델 이름</label>
+    <input type="text" name="geminiModel" value="${esc(s.geminiModel)}">
+    <label>키 (cm) — 보폭 계산용</label>
+    <input type="number" name="heightCm" value="${esc(s.heightCm)}" min="120" max="220">
+    <label>보폭 (m) — 0이면 키로 계산</label>
+    <input type="number" name="strideM" value="${esc(s.strideM)}" step="0.01" min="0" max="1.2">
+    <div class="help">지금 쓰는 보폭: ${stride().toFixed(2)}m. 간판으로 위치를 두 번 잡으면 그 사이 걸음으로 자동 보정돼요.</div>
+    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 보폭 자동 보정</label>
+    <label>걸음 감지 민감도 (작을수록 예민)</label>
+    <input type="number" name="sensitivity" value="${esc(s.sensitivity)}" step="0.1" min="0.5" max="2.5">
+    <label class="check"><input type="checkbox" name="avoidStairs" ${s.avoidStairs ? 'checked' : ''}> 계단 피하기 (캐리어·유모차: 엘리베이터·에스컬레이터 우선)</label>
+    <label>배경지도</label>
+    <select name="baseLayer"><option value="osm" ${s.baseLayer === 'osm' ? 'selected' : ''}>OpenStreetMap (키 필요 없음)</option><option value="google" ${s.baseLayer === 'google' ? 'selected' : ''}>Google (Map Tiles API 필요)</option></select>
+    <div class="btns" style="display:flex;gap:6px;margin-top:16px"><button class="btn primary" type="submit">저장</button><button class="btn danger" type="button" data-act="clearKeys">키 지우기</button></div>
+    <p class="help">키는 이 휴대폰 브라우저에만 저장되고, Google 서버에만 보내져요.</p>
+  </form>`);
+};
+document.addEventListener('submit', (e) => {
+  if (e.target.id !== 'settingsForm') return;
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const s = S.settings;
+  const prevBase = s.baseLayer, prevKey = s.googleKey;
+  s.googleKey = String(f.get('googleKey') || '').trim();
+  s.geminiKey = String(f.get('geminiKey') || '').trim();
+  s.geminiModel = String(f.get('geminiModel') || 'gemini-2.5-flash').trim();
+  s.heightCm = Number(f.get('heightCm')) || 170;
+  s.strideM = Number(f.get('strideM')) || 0;
+  s.sensitivity = Math.min(2.5, Math.max(0.5, Number(f.get('sensitivity')) || 1));
+  s.avoidStairs = f.get('avoidStairs') === 'on';
+  s.autoCalibrateStride = f.get('autoCalibrateStride') === 'on';
+  s.baseLayer = String(f.get('baseLayer'));
+  saveSettings(s);
+  if (S.stepper) S.stepper.sensitivity = s.sensitivity;
+  if (prevBase !== s.baseLayer || prevKey !== s.googleKey) setBaseLayer();
+  closeSheet();
+  toast('저장했어요');
+  if (S.route) computeRoute(true);
+  updatePanel();
+});
+actions.clearKeys = () => {
+  S.settings.googleKey = '';
+  S.settings.geminiKey = '';
+  saveSettings(S.settings);
+  closeSheet();
+  setBaseLayer();
+  toast('키를 지웠어요');
+};
+
+$('btnCenter').onclick = () => {
+  if (S.pos) { S.level = S.posLevel; map.setView([S.pos.lat, S.pos.lng], Math.max(map.getZoom(), 18)); redrawAll(); }
+  else toast('아직 위치가 없어요');
+};
+
+// ───────── 기타 ─────────
+function throttle(fn, ms) {
+  let t = 0;
+  return (...a) => { const now = Date.now(); if (now - t > ms) { t = now; fn(...a); } };
+}
+
+// ───────── 시작 ─────────
+(async function init() {
+  await setBaseLayer();
+  try {
+    const k = lastArea.get();
+    if (k) {
+      const rec = await areaStore.get(k);
+      if (rec) {
+        const area = deserializeArea(rec.data);
+        useArea(area, k);
+        const b = area.bbox;
+        map.fitBounds([[b.s, b.w], [b.n, b.e]]);
+      }
+    }
+  } catch (e) {
+    console.warn(e);
+  }
+  redrawAll();
+  if (!S.area) {
+    toast('메뉴(☰) → 지도 이동으로 지역을 고른 뒤 "지금 화면 받기"를 눌러 주세요', 5000);
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+})();
+
+// 디버그용
+window.__ugnav = S;
+window.__ugnavMap = map;
