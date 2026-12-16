@@ -99,12 +99,37 @@ function dispatchAct(ev) {
 document.addEventListener('click', dispatchAct);
 
 // ───────── 층 표시 ─────────
+// 우메다처럼 고층 빌딩이 섞이면 35F까지 나오므로, 지하~3F 중 통로가 있는 층만 먼저 보이고 나머지는 접어 둠
+const levelCountCache = new WeakMap();
+function levelEdgeCounts(area) {
+  let m = levelCountCache.get(area);
+  if (!m) {
+    m = new Map();
+    for (const e of area.edges) for (const l of e.levels) m.set(l, (m.get(l) || 0) + 1);
+    levelCountCache.set(area, m);
+  }
+  return m;
+}
+function visibleLevels() {
+  const all = S.area?.levels || [0];
+  if (S.showAllFloors || all.length <= 6) return { shown: all, hidden: 0 };
+  const cnt = levelEdgeCounts(S.area);
+  const keep = new Set([0, S.level]);
+  if (S.pos) keep.add(S.posLevel);
+  if (S.dest?.level != null) keep.add(S.dest.level);
+  if (S.route) S.route.segments.forEach((sg) => keep.add(sg.level));
+  const shown = all.filter((lv) => keep.has(lv) || (lv <= 2 && (cnt.get(lv) || 0) > 0));
+  return { shown, hidden: all.length - shown.length };
+}
 function renderFloors() {
   const nav = $('floors');
-  const levels = S.area?.levels || [0];
+  const { shown, hidden } = visibleLevels();
   const routeLv = new Set(S.route ? S.route.segments.map((s) => s.level) : []);
-  nav.innerHTML = levels.map((lv) => `<button data-act="floor" data-lv="${lv}" class="${lv === S.level ? 'on' : ''} ${lv === S.posLevel && S.pos ? 'me' : ''} ${routeLv.has(lv) ? 'route' : ''}">${levelName(lv)}</button>`).join('');
+  nav.innerHTML = shown.map((lv) => `<button data-act="floor" data-lv="${lv}" class="${lv === S.level ? 'on' : ''} ${lv === S.posLevel && S.pos ? 'me' : ''} ${routeLv.has(lv) ? 'route' : ''}">${levelName(lv)}</button>`).join('')
+    + (hidden > 0 ? `<button data-act="allFloors" class="more" aria-label="위층 더 보기">위층<br>+${hidden}</button>`
+      : S.showAllFloors && (S.area?.levels.length || 0) > 6 ? '<button data-act="allFloors" class="more">접기</button>' : '');
 }
+actions.allFloors = () => { S.showAllFloors = !S.showAllFloors; renderFloors(); };
 actions.floor = (d) => { S.level = Number(d.lv); redrawAll(); };
 
 function drawFloor() {
@@ -265,7 +290,37 @@ function updatePanel() {
     $('instrIcon').textContent = nx.kind === 'level' ? (nx.toLevel > nx.level ? '⬆️' : '⬇️') : nx.kind === 'arrive' ? '🏁' : nx.kind === 'turn' ? (nx.dir > 0 ? '↱' : '↰') : '↑';
     $('instrText').textContent = S.holdAt ? nx.text : `${fmtDist(nx.remaining)} 뒤 ${nx.text}`;
     $('instrSub').textContent = `남은 거리 ${fmtDist(remainAll)} · ${summarize(S.route)}`;
-  } else box.hidden = true;
+    box.classList.remove('guide');
+  } else {
+    // 경로가 없을 때: 다음에 할 일을 띠에 보여 줌
+    const g = nextStepGuide();
+    box.hidden = !g;
+    box.classList.add('guide');
+    if (g) {
+      $('instrIcon').textContent = g.icon;
+      $('instrText').textContent = g.text;
+      $('instrSub').textContent = g.sub || '';
+    }
+  }
+  const needPos = !!S.dest && !S.pos;
+  $('btnPhoto').classList.toggle('hint', needPos);
+  $('btnPick').classList.toggle('hint', needPos);
+  // 아래 패널 높이에 맞춰 지도 버튼·알림 위치 조정
+  const ph = $('panel').offsetHeight;
+  if (ph) {
+    $('mapButtons').style.bottom = `${ph + 10}px`;
+    $('toast').style.bottom = `${ph + 14}px`;
+  }
+}
+
+function nextStepGuide() {
+  if (!S.area) return { icon: '🗺️', text: '먼저 이 지역 지도를 받아 주세요', sub: '☰ 메뉴 → 이 지역 지도 받기 (눌러서 열기)', act: 'menu' };
+  if (!S.dest) return { icon: '🔍', text: '위 검색창에서 목적지를 찾아 주세요', sub: '가게 이름, 역 이름, 출구 번호 모두 돼요', act: 'search' };
+  if (!S.pos) {
+    const fl = S.dest.level != null ? ` (${levelName(S.dest.level)})` : '';
+    return { icon: '📍', text: '이제 지금 위치를 잡아 주세요', sub: `🎯 ${S.dest.name || '목적지'}${fl} · 📷 간판 찍기 또는 📍 지도에서 누르기`, act: 'pick' };
+  }
+  return { icon: '⚠️', text: '경로를 찾지 못했어요', sub: '눌러서 다시 계산 · 지도 범위를 넓혀 받으면 나아질 수 있어요', act: 'reroute' };
 }
 
 // ───────── 보폭 ─────────
@@ -330,7 +385,7 @@ function setDest(d) {
   else {
     map.setView([d.lat, d.lng], 18);
     if (d.level != null) S.level = d.level;
-    toast('목적지를 정했어요. 이제 간판을 찍거나 지도에서 지금 위치를 찍어 주세요', 4000);
+    toast('목적지를 정했어요. 이제 지금 위치를 잡아 주세요', 3000);
     redrawAll();
   }
 }
@@ -637,6 +692,12 @@ $('instruction').onclick = () => {
   } else if (S.route) {
     openSheet('경로 안내', `<ul class="list">${S.route.steps.map((st) => `<li><div class="t">${esc(st.text)}</div><div class="s">${fmtDist(st.at)} 지점 · ${levelName(st.level)}</div></li>`).join('')}</ul>
       <div class="btns"><button class="btn" data-act="reroute">지금 위치에서 다시 계산</button><button class="btn danger" data-act="clearRoute">안내 끝내기</button></div>`);
+  } else {
+    const g = nextStepGuide();
+    if (g?.act === 'menu') $('btnMenu').click();
+    else if (g?.act === 'search') $('searchInput').focus();
+    else if (g?.act === 'pick') $('btnPick').click();
+    else if (g?.act === 'reroute') computeRoute();
   }
 };
 actions.reroute = () => { closeSheet(); computeRoute(); };

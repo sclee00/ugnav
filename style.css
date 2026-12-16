@@ -3,6 +3,7 @@
   --bg: #fff; --fg: #202124; --line: #dadce0; --soft: #f1f3f4;
   --safe-b: env(safe-area-inset-bottom, 0px); --safe-t: env(safe-area-inset-top, 0px);
 }
+[hidden] { display: none !important; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; height: 100%; overflow: hidden; font-family: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; color: var(--fg); background: var(--bg); }
 button { font: inherit; color: inherit; }
@@ -19,6 +20,7 @@ button.icon { width: 46px; height: 46px; border: none; border-radius: 23px; back
 #floors button.on { background: var(--blue); color: #fff; }
 #floors button.me::after { content: ''; position: absolute; left: 4px; top: 50%; width: 6px; height: 6px; margin-top: -3px; border-radius: 3px; background: var(--blue); }
 #floors button.on.me::after { background: #fff; }
+#floors button.more { font-size: 11px; font-weight: 600; color: var(--blue); height: 44px; line-height: 1.2; }
 #floors button.route { box-shadow: inset -4px 0 0 #8ab4f8; }
 
 #mapButtons { position: fixed; right: 8px; bottom: calc(196px + var(--safe-b)); z-index: 1000; }
@@ -30,7 +32,9 @@ button.round { width: 46px; height: 46px; border: none; border-radius: 23px; bac
 #banner button.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
 
 #panel { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; background: #fff; border-radius: 16px 16px 0 0; box-shadow: 0 -2px 10px rgba(0,0,0,.2); padding: 10px 10px calc(10px + var(--safe-b)); }
-#instruction { display: flex; gap: 12px; align-items: center; background: var(--green); color: #fff; border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+#instruction:not([hidden]) { display: flex; }
+#instruction { gap: 12px; align-items: center; background: var(--green); color: #fff; border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+#instruction.guide { background: var(--blue); cursor: pointer; }
 #instrIcon { font-size: 30px; width: 36px; text-align: center; }
 #instrText { font-size: 18px; font-weight: 700; line-height: 1.25; }
 #instrSub { font-size: 13px; opacity: .9; margin-top: 2px; }
@@ -42,10 +46,13 @@ button.round { width: 46px; height: 46px; border: none; border-radius: 23px; bac
 .act.primary { background: var(--blue); border-color: var(--blue); }
 .act.primary span { color: #fff; }
 .act.on { background: #e8f0fe; border-color: var(--blue); }
+.act.hint { border: 2px solid var(--blue); animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 5px rgba(26,115,232,.3); } }
 .act:disabled { opacity: .4; }
 
 #sheetBackdrop { position: fixed; inset: 0; background: rgba(0,0,0,.3); z-index: 1999; }
-#sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 86vh; z-index: 2000; background: #fff; border-radius: 16px 16px 0 0; display: flex; flex-direction: column; padding-bottom: var(--safe-b); }
+#sheet:not([hidden]) { display: flex; flex-direction: column; }
+#sheet { position: fixed; left: 0; right: 0; bottom: 0; max-height: 86vh; z-index: 2000; background: #fff; border-radius: 16px 16px 0 0;  padding-bottom: var(--safe-b); }
 #sheetHead { display: flex; align-items: center; padding: 10px 10px 6px 16px; border-bottom: 1px solid var(--line); }
 #sheetHead h2 { flex: 1; font-size: 17px; margin: 0; }
 #sheetHead .icon { box-shadow: none; width: 40px; height: 40px; }
