@@ -31,11 +31,18 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '10 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '11 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
 let baseLayer = null;
+// 층 지도와 경로를 따로 그리는 판(pane): 확대·축소 때 층 지도를 다시 그려도 경로를 덮지 않게
+// (캔버스 하나에 그리면 나중에 그린 층 지도가 경로 위로 올라와 경로가 사라져 보임)
+for (const [name, z] of [['floorPane', 350], ['routePane', 380]]) {
+  const pane = map.createPane(name);
+  pane.style.zIndex = String(z);
+  pane.style.pointerEvents = 'none';
+}
 const floorLayer = L.layerGroup().addTo(map);
 const poiLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
@@ -227,7 +234,7 @@ function drawFloor() {
         ? { color: '#9aa0a6', weight: 1, fillColor: '#fef7e0', fillOpacity: 0.6 }
         : { color: '#bdc1c6', weight: 1, fillColor: '#e8f0fe', fillOpacity: 0.5 };
     }
-    L.polygon(sh.geom, { ...style, interactive: false }).addTo(floorLayer);
+    L.polygon(sh.geom, { ...style, interactive: false, pane: 'floorPane' }).addTo(floorLayer);
   }
   // 걷는 길: 이 층은 진하게, 층 연결(계단 등)은 주황
   const lines = [];
@@ -251,10 +258,10 @@ function drawFloor() {
     // 지하 지도: 통로를 흰 길처럼 굵게 (테두리 + 속)
     const w = corridorWidth(zoom);
     if (lines.length) {
-      L.polyline(lines, { color: '#a7acb3', weight: w + 3, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(floorLayer);
-      L.polyline(lines, { color: '#ffffff', weight: w, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(floorLayer);
+      L.polyline(lines, { color: '#a7acb3', weight: w + 3, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false, pane: 'floorPane' }).addTo(floorLayer);
+      L.polyline(lines, { color: '#ffffff', weight: w, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false, pane: 'floorPane' }).addTo(floorLayer);
     }
-    if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: Math.max(5, w * 0.6), opacity: 0.95, lineCap: 'round', interactive: false }).addTo(floorLayer);
+    if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: Math.max(5, w * 0.6), opacity: 0.95, lineCap: 'round', interactive: false, pane: 'floorPane' }).addTo(floorLayer);
     // 통로 이름 (화면 안, 너무 많으면 긴 것부터)
     if (zoom >= 17) {
       const inView = map.getBounds();
@@ -270,8 +277,8 @@ function drawFloor() {
         });
     }
   } else {
-    if (lines.length) L.polyline(lines, { color: lv < 0 ? '#5f6368' : '#80868b', weight: 4, opacity: 0.55, interactive: false }).addTo(floorLayer);
-    if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: 5, opacity: 0.9, interactive: false }).addTo(floorLayer);
+    if (lines.length) L.polyline(lines, { color: lv < 0 ? '#5f6368' : '#80868b', weight: 4, opacity: 0.55, interactive: false, pane: 'floorPane' }).addTo(floorLayer);
+    if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: 5, opacity: 0.9, interactive: false, pane: 'floorPane' }).addTo(floorLayer);
   }
   // 가게·출구 표시
   // 점이 겹쳐 지도를 가리지 않게: 줌이 낮으면 출구·역만, 화면에서 서로 가까운 점은 하나만 그림
@@ -374,10 +381,10 @@ function drawRoute() {
     const seg = [[sg.from.lat, sg.from.lng], [sg.to.lat, sg.to.lng]];
     (sg.level === lv || (sg.edge.connector && (sg.toLevel === lv)) ? here : other).push(seg);
   }
-  if (other.length) L.polyline(other, { color: '#8ab4f8', weight: 5, opacity: 0.7, dashArray: '6 8', interactive: false }).addTo(routeLayer);
+  if (other.length) L.polyline(other, { color: '#8ab4f8', weight: 5, opacity: 0.7, dashArray: '6 8', interactive: false, pane: 'routePane' }).addTo(routeLayer);
   if (here.length) {
-    L.polyline(here, { color: '#fff', weight: 9, opacity: 0.9, interactive: false }).addTo(routeLayer);
-    L.polyline(here, { color: '#1a73e8', weight: 6, opacity: 1, interactive: false }).addTo(routeLayer);
+    L.polyline(here, { color: '#fff', weight: 9, opacity: 0.9, interactive: false, pane: 'routePane' }).addTo(routeLayer);
+    L.polyline(here, { color: '#1a73e8', weight: 6, opacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
   }
   // 이미 지나온 부분은 회색
   if (S.progress > 1) {
@@ -388,7 +395,7 @@ function drawRoute() {
       const end = s0 + sg.len <= S.progress ? sg.to : pointAt(S.route, S.progress);
       done.push([[sg.from.lat, sg.from.lng], [end.lat, end.lng]]);
     }
-    if (done.length) L.polyline(done, { color: '#9aa0a6', weight: 6, opacity: 1, interactive: false }).addTo(routeLayer);
+    if (done.length) L.polyline(done, { color: '#9aa0a6', weight: 6, opacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
   }
   // 층 이동 지점: 가까이 붙은 것(30m 안)은 한 표지로 합치고, 표지는 점 옆(오른쪽 위)에 두어 목적지 핀을 가리지 않게 함
   const marks = [];
@@ -400,7 +407,7 @@ function drawRoute() {
     else marks.push({ p: st.point, labels: [label] });
   }
   for (const m of marks) {
-    L.circleMarker([m.p.lat, m.p.lng], { radius: 5, color: '#1a73e8', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false }).addTo(routeLayer);
+    L.circleMarker([m.p.lat, m.p.lng], { radius: 5, color: '#1a73e8', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
     L.marker([m.p.lat, m.p.lng], {
       icon: L.divIcon({ className: '', html: `<div class="lvl-icon">${m.labels.join(' → ')}</div>`, iconSize: null, iconAnchor: [-8, 26] }),
       interactive: false,
