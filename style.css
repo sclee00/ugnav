@@ -162,3 +162,11 @@ body.nav #banner { top: calc(66px + var(--safe-t)); }
 
 /* 열차 타는 곳 안내 */
 .guideBox { background: #e8f0fe; border-radius: 10px; padding: 10px 12px; font-size: 14px; line-height: 1.45; margin: 4px 0 8px; }
+
+/* 꺾는 곳 사진 */
+.turnPhotoBox:empty { display: none; }
+.turnPhotos { display: flex; gap: 6px; margin-top: 8px; overflow-x: auto; }
+.turnPhotos img { height: 96px; width: auto; max-width: 150px; object-fit: cover; border-radius: 8px; background: var(--soft); flex: 0 0 auto; }
+.stepPhoto .turnPhotos img { height: 72px; }
+.turnPhotoNote { font-size: 11px; color: var(--gray); margin-top: 2px; }
+.linkBtn { border: 0; background: none; color: var(--blue); padding: 0; font: inherit; }

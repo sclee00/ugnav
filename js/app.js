@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '16 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '17 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -669,6 +669,7 @@ function computeRoute(silent = false) {
     } else toast(`경로: ${summarize(r)}${S.dest.level == null ? ' · 목적지 층은 추정' : ''}`, 4000);
   } else toast('경로를 다시 계산했어요');
   if (!S.tracking && !silent) autoStartTracking();
+  prefetchTurnPhotos(r);
   redrawAll();
 }
 
@@ -1213,11 +1214,70 @@ actions.hideBanner = () => hideBanner();
 // ───────── 갈림길 확인 카드 ─────────
 // 걸음 수만으로는 오차가 쌓이므로, 꺾는 곳마다 눈에 보이는 표지로 위치를 한 번 눌러 맞춤
 const CP_AHEAD = 6; // m: 갈림길 이만큼 앞에서 물어봄
+// ───────── 꺾는 곳 사진 ─────────
+// 지하 통로 사진은 Google에도 거의 없어서, 꺾는 곳 옆 표지(가게·출구)의 Google 사진으로 대신함.
+// 인터넷이 되는 동안(경로를 찾은 직후) 미리 받아 두고, 사진이 없거나 키·인터넷이 없으면 조용히 뺌.
+const TURN_PHOTO_MAX = 8; // 경로 하나에서 미리 찾는 꺾는 곳 수 (Google 호출을 줄이려고)
+const turnPhotoCache = new Map(); // lm.id → Promise<[{url, credit}]>
+function turnPhotos(lm) {
+  if (!lm || !S.settings.googleKey || !navigator.onLine) return Promise.resolve([]);
+  if (turnPhotoCache.has(lm.id)) return turnPhotoCache.get(lm.id);
+  const poi = poiById(lm.id);
+  // Google 검색은 간판에 적힌 원래 이름(일본어·영어)으로
+  const name = poi ? (poi.name || poi.nameJa || poi.nameEn || poi.brand || lm.label) : lm.label;
+  const pr = (async () => {
+    try {
+      const place = await G.placeAt(S.settings.googleKey, { lat: lm.lat, lng: lm.lng }, name);
+      if (!place || place.dist > 50) return [];
+      const photos = await G.placePhotos(S.settings.googleKey, place, 4);
+      // 사진 파일도 미리 받아 둠 (지하에서 인터넷이 끊겨도 보이게)
+      photos.slice(0, 2).forEach((ph) => { const im = new Image(); im.src = ph.url; });
+      return photos;
+    } catch (e) {
+      turnPhotoCache.delete(lm.id); // 실패는 기억하지 않음 (다음에 다시 시도)
+      return [];
+    }
+  })();
+  turnPhotoCache.set(lm.id, pr);
+  return pr;
+}
+function prefetchTurnPhotos(route) {
+  if (!S.settings.googleKey || !navigator.onLine || !route) return;
+  const lms = route.steps.filter((st) => st.kind === 'turn' && st.lm).map((st) => st.lm);
+  lms.slice(0, TURN_PHOTO_MAX).forEach((lm) => turnPhotos(lm));
+}
+function turnPhotoStrip(photos, lmId) {
+  return `<div class="turnPhotos">${photos.slice(0, 3).map((ph) => `<img src="${esc(ph.url)}" alt="" data-act="turnPhotoOpen" data-id="${esc(lmId)}">`).join('')}</div><div class="turnPhotoNote">꺾는 곳 옆 가게 사진 (Google)${photos[0]?.credit ? ` · ${esc(photos[0].credit)}` : ''}</div>`;
+}
+async function fillTurnPhoto(box, lm) {
+  if (!box || !lm) return;
+  const photos = await turnPhotos(lm);
+  if (!box.isConnected) return;
+  if (!photos.length) { box.remove(); return; }
+  box.innerHTML = turnPhotoStrip(photos, lm.id);
+}
+actions.turnPhotoOpen = (d) => {
+  const st = S.route?.steps.find((x) => x.lm?.id === d.id);
+  const lm = st?.lm;
+  if (!lm) return;
+  const body = openSheet(`${landmarkText(lm)} 사진`, `<p class="muted">${esc(st.text)}</p><div id="tpBox"><p class="muted"><span class="spinner"></span>사진 찾는 중…</p></div>
+    <p class="muted">지하 통로 사진은 Google에도 거의 없어서 꺾는 곳 옆 가게·출구의 사진을 보여 줘요. 가게 안이나 바깥에서 찍은 사진일 수 있어요.</p>`);
+  turnPhotos(lm).then((photos) => {
+    const box = body.querySelector('#tpBox');
+    if (!box?.isConnected) return;
+    box.innerHTML = photos.length
+      ? `<div class="photos">${photos.map((p) => `<figure><img src="${esc(p.url)}" loading="lazy" alt=""><figcaption>${p.credit ? `사진: ${esc(p.credit)}` : ''}</figcaption></figure>`).join('')}</div>`
+      : `<p class="muted">${S.settings.googleKey ? 'Google에 이 가게 사진이 없어요.' : '사진은 Google API 키가 있어야 보여요 (메뉴 → 설정).'}</p>`;
+  });
+};
+
 function showCheckpoint(cp, longWait = false) {
   const turn = cp.text.replace(/^.*앞에서 /, '');
   const q = cp.lm ? `${esc(landmarkText(cp.lm))}${cp.lm.type ? ` <span class="muted">(${esc(cp.lm.type)})</span>` : ''}이(가) 보이나요?` : '꺾어지는 갈림길이 보이나요?';
   showBanner(`${longWait ? '<b>한참 걸었는데 아직이에요. 혹시 지나쳤나요?</b><br>' : ''}<b>${q}</b><br>거기서 ${esc(turn)}
+    ${cp.lm && S.settings.googleKey ? '<div id="cpPhotoBox" class="turnPhotoBox"></div>' : ''}
     <div class="row"><button class="primary" data-act="cpHere">보여요 · 여기예요</button><button data-act="cpNotYet">아직</button><button data-act="cpPhoto">📷 간판</button></div>`);
+  if (cp.lm) fillTurnPhoto($('cpPhotoBox'), cp.lm);
   drawRoute();
   updatePanel();
 }
@@ -1290,8 +1350,9 @@ $('instruction').onclick = () => {
       ${c.reasons.length ? `<div class="s">추정 이유: ${esc(c.reasons.join(', '))} (지도에 주황 점선)</div>` : '<div class="s">모든 구간이 층 정보가 있는 통로 데이터로 이어져요.</div>'}
       ${S.dest?.level == null ? '<div class="s">목적지 층은 추정이에요.</div>' : ''}
       ${S.pos && S.dest ? `<div class="s"><a href="${esc(G.googleDirectionsLink(S.pos, S.dest))}" target="_blank" rel="noopener">구글 길찾기로 비교하기</a> (지하 통로는 구글도 부정확할 수 있어요)</div>` : ''}</div>`;
-    openSheet('경로 안내', `${confHtml}<ul class="list">${S.route.steps.map((st) => `<li><div class="t">${esc(st.text)}</div><div class="s">약 ${Math.max(1, Math.round(st.at / stride()))}걸음째 (${fmtDist(st.at)}) · ${levelName(st.level)}</div></li>`).join('')}</ul>
+    openSheet('경로 안내', `${confHtml}<ul class="list">${S.route.steps.map((st, i) => `<li><div class="t">${esc(st.text)}</div><div class="s">약 ${Math.max(1, Math.round(st.at / stride()))}걸음째 (${fmtDist(st.at)}) · ${levelName(st.level)}${st.kind === 'turn' && st.lm && S.settings.googleKey ? ` · <button class="linkBtn" data-act="turnPhotoOpen" data-id="${esc(st.lm.id)}">📷 사진</button>` : ''}</div>${st.kind === 'turn' && st.lm && S.settings.googleKey ? `<div class="turnPhotoBox stepPhoto" data-step="${i}"></div>` : ''}</li>`).join('')}</ul>
       <div class="btns"><button class="btn" data-act="reroute">지금 위치에서 다시 계산</button><button class="btn danger" data-act="clearRoute">안내 끝내기</button></div>`);
+    document.querySelectorAll('.stepPhoto').forEach((box) => fillTurnPhoto(box, S.route.steps[+box.dataset.step]?.lm));
   } else {
     const g = nextStepGuide();
     if (g?.act === 'menu') $('btnMenu').click();
