@@ -57,8 +57,40 @@ async function setBaseLayer() {
       maxZoom: 21, maxNativeZoom: 19, attribution: '© OpenStreetMap contributors',
     });
   }
-  baseLayer.addTo(map);
-  baseLayer.bringToBack();
+  applyBaseVisibility();
+}
+
+// ───────── 지하 지도 ─────────
+// 지하층을 볼 때는 지상 길(배경지도)을 숨기고, 받아 둔 OSM 지하 통로를 주 지도로 그림.
+// 배경지도는 인터넷이 있어야 보이지만, 지하 지도는 받아 둔 자료로 그려서 지하에서도 보임.
+function undergroundView() {
+  return !!S.area && S.level < 0 && !S.settings.showSurface;
+}
+function applyBaseVisibility() {
+  const ug = undergroundView();
+  $('map').classList.toggle('ug', ug);
+  const btn = $('btnSurface');
+  if (btn) {
+    btn.hidden = !(S.area && S.level < 0);
+    btn.classList.toggle('on', !!S.settings.showSurface);
+    btn.setAttribute('aria-pressed', S.settings.showSurface ? 'true' : 'false');
+    btn.title = S.settings.showSurface ? '지상 지도 끄기' : '지상 지도 켜기';
+  }
+  if (!baseLayer) return;
+  if (ug) {
+    if (map.hasLayer(baseLayer)) map.removeLayer(baseLayer);
+  } else if (!map.hasLayer(baseLayer)) {
+    baseLayer.addTo(map);
+    baseLayer.bringToBack();
+  }
+}
+// 줌에 따라 통로 굵기를 바꿔 실제 통로처럼 보이게 함
+function corridorWidth(zoom) {
+  if (zoom >= 20) return 20;
+  if (zoom >= 19) return 14;
+  if (zoom >= 18) return 9;
+  if (zoom >= 17) return 6;
+  return 4;
 }
 
 // ───────── 작은 UI 도구 ─────────
@@ -156,22 +188,32 @@ actions.floor = (d) => {
 function drawFloor() {
   floorLayer.clearLayers();
   poiLayer.clearLayers();
+  applyBaseVisibility();
   if (!S.area) return;
   const a = S.area;
   const lv = S.level;
+  const ug = undergroundView();
   // 실내 공간 윤곽 (화면 근처만)
   const vb = map.getBounds().pad(0.5);
   for (const sh of a.shapes) {
     if (!sh.levels.includes(lv)) continue;
     if (!vb.contains([sh.geom[0].lat, sh.geom[0].lng])) continue;
-    const style = sh.kind === 'room'
-      ? { color: '#9aa0a6', weight: 1, fillColor: '#fef7e0', fillOpacity: 0.6 }
-      : { color: '#bdc1c6', weight: 1, fillColor: '#e8f0fe', fillOpacity: 0.5 };
+    let style;
+    if (ug) {
+      style = sh.kind === 'room'
+        ? { color: '#d9c48c', weight: 1, fillColor: '#fff3d1', fillOpacity: 1 }
+        : { color: '#b8bcc2', weight: 1, fillColor: '#ffffff', fillOpacity: 1 };
+    } else {
+      style = sh.kind === 'room'
+        ? { color: '#9aa0a6', weight: 1, fillColor: '#fef7e0', fillOpacity: 0.6 }
+        : { color: '#bdc1c6', weight: 1, fillColor: '#e8f0fe', fillOpacity: 0.5 };
+    }
     L.polygon(sh.geom, { ...style, interactive: false }).addTo(floorLayer);
   }
   // 걷는 길: 이 층은 진하게, 층 연결(계단 등)은 주황
   const lines = [];
   const connectors = [];
+  const named = new Map(); // 통로 이름 → 가장 긴 구간
   const view = map.getBounds().pad(0.5);
   const vs = view.getSouth(), vn = view.getNorth(), vw = view.getWest(), ve = view.getEast();
   for (const e of a.edges) {
@@ -180,11 +222,39 @@ function drawFloor() {
     // 화면 밖 길은 건너뜀 (넓은 지역에서도 지도가 느려지지 않게)
     if ((p1.lat < vs && p2.lat < vs) || (p1.lat > vn && p2.lat > vn) || (p1.lng < vw && p2.lng < vw) || (p1.lng > ve && p2.lng > ve)) continue;
     (e.connector ? connectors : lines).push([[p1.lat, p1.lng], [p2.lat, p2.lng]]);
+    if (ug && e.name && !e.connector) {
+      const cur = named.get(e.name);
+      if (!cur || e.len > cur.len) named.set(e.name, { len: e.len, lat: (p1.lat + p2.lat) / 2, lng: (p1.lng + p2.lng) / 2 });
+    }
   }
-  if (lines.length) L.polyline(lines, { color: lv < 0 ? '#5f6368' : '#80868b', weight: 4, opacity: 0.55, interactive: false }).addTo(floorLayer);
-  if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: 5, opacity: 0.9, interactive: false }).addTo(floorLayer);
-  // 가게·출구 표시
   const zoom = map.getZoom();
+  if (ug) {
+    // 지하 지도: 통로를 흰 길처럼 굵게 (테두리 + 속)
+    const w = corridorWidth(zoom);
+    if (lines.length) {
+      L.polyline(lines, { color: '#a7acb3', weight: w + 3, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(floorLayer);
+      L.polyline(lines, { color: '#ffffff', weight: w, opacity: 1, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(floorLayer);
+    }
+    if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: Math.max(5, w * 0.6), opacity: 0.95, lineCap: 'round', interactive: false }).addTo(floorLayer);
+    // 통로 이름 (화면 안, 너무 많으면 긴 것부터)
+    if (zoom >= 17) {
+      const inView = map.getBounds();
+      [...named.entries()]
+        .filter(([, v]) => inView.contains([v.lat, v.lng]) && v.len >= (zoom >= 19 ? 10 : 30))
+        .sort((x, y) => y[1].len - x[1].len)
+        .slice(0, zoom >= 19 ? 30 : 12)
+        .forEach(([name, v]) => {
+          L.marker([v.lat, v.lng], {
+            interactive: false,
+            icon: L.divIcon({ className: 'ug-name', html: `<span>${esc(name)}</span>`, iconSize: null }),
+          }).addTo(floorLayer);
+        });
+    }
+  } else {
+    if (lines.length) L.polyline(lines, { color: lv < 0 ? '#5f6368' : '#80868b', weight: 4, opacity: 0.55, interactive: false }).addTo(floorLayer);
+    if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: 5, opacity: 0.9, interactive: false }).addTo(floorLayer);
+  }
+  // 가게·출구 표시
   const bounds = map.getBounds().pad(0.3);
   let n = 0;
   for (const p of a.pois) {
@@ -212,7 +282,8 @@ function poiPopup(p) {
   el.addEventListener('click', dispatchAct);
   el.innerHTML = `<b>${esc(poiLabel(p))}</b><div class="muted">${esc(p.type)} · ${esc(lv)}${p.nameEn && p.nameEn !== p.name ? `<br>${esc(p.nameEn)}` : ''}</div>
       <div class="btns"><button class="btn primary" data-act="destPoi" data-id="${esc(p.id)}">여기로 길찾기</button>
-      <button class="btn" data-act="herePoi" data-id="${esc(p.id)}">지금 여기 있어요</button></div>`;
+      <button class="btn" data-act="herePoi" data-id="${esc(p.id)}">지금 여기 있어요</button>
+      <button class="btn" data-act="poiPhotos" data-id="${esc(p.id)}">📷 사진 보기</button></div>`;
   L.popup().setLatLng([p.lat, p.lng]).setContent(el).openOn(map);
 }
 const poiById = (id) => S.area?.pois.find((p) => p.id === id);
@@ -222,6 +293,28 @@ actions.herePoi = (d) => {
   const p = poiById(d.id);
   if (p) askHereFloor(poiToDest(p));
 };
+// 지도 위 점(가게·출구)을 누르고 "사진 보기"를 고르면 그 장소의 사진을 보여 줌
+actions.poiPhotos = (d) => {
+  map.closePopup();
+  const p = poiById(d.id);
+  if (!p) return;
+  const dd = poiToDest(p);
+  const lv = p.levelGuessed ? '층 정보 없음' : p.levels.map(levelName).join('·');
+  const body = openSheet(poiLabel(p), `
+    <p class="muted">${esc(p.type)} · ${esc(lv)}</p>
+    <div class="btns" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn primary" data-act="poiGo" data-id="${esc(p.id)}">여기로 길찾기</button>
+      <a class="btn" href="${esc(G.googleMapsLink(dd))}" target="_blank" rel="noopener">구글 지도에서 열기</a>
+    </div>
+    <div id="poiPhotos"><p class="muted"><span class="spinner"></span>사진 찾는 중…</p></div>`);
+  const box = body.querySelector('#poiPhotos');
+  if (!S.settings.googleKey) {
+    box.innerHTML = '<p class="muted">사진은 Google API 키가 있어야 보여요 (메뉴 → 설정). 위의 "구글 지도에서 열기"로도 볼 수 있어요.</p>';
+    return;
+  }
+  loadPlacePhotos(box, dd);
+};
+actions.poiGo = (d) => { closeSheet(); const p = poiById(d.id); if (p) setDest(poiToDest(p)); };
 function poiToDest(p) {
   return { name: poiLabel(p), lat: p.lat, lng: p.lng, level: p.levelGuessed ? null : p.levels[0], poiId: p.id, source: 'osm' };
 }
@@ -887,6 +980,25 @@ function stepFree(st) {
 // ───────── 목적지 사진·360° ─────────
 $('btnDest').onclick = () => actions.destInfo();
 $('stFloor').onclick = () => actions.myFloor();
+// 장소 사진 (Google 장소 사진). 이름과 좌표로 80m 안의 Google 장소를 찾아 그 사진을 보여 줌
+async function loadPlacePhotos(box, d) {
+  const key = S.settings.googleKey;
+  try {
+    let place = d.placeId ? d : null;
+    if (!place) {
+      place = await G.placeAt(key, d, d.name);
+      if (place && place.dist > 80) place = null;
+    }
+    const photos = place ? await G.placePhotos(key, place) : [];
+    if (!box?.isConnected) return;
+    box.innerHTML = photos.length
+      ? `<div class="photos">${photos.map((p) => `<figure><img src="${esc(p.url)}" loading="lazy" alt=""><figcaption>${p.credit ? `사진: ${esc(p.credit)}` : ''}</figcaption></figure>`).join('')}</div>`
+      : '<p class="muted">Google에 등록된 사진을 찾지 못했어요.</p>';
+  } catch (e) {
+    if (box?.isConnected) box.innerHTML = `<p class="muted">사진을 불러오지 못했어요. 지하라 인터넷이 약할 수 있어요. (${esc(e.message)})</p>`;
+  }
+}
+
 actions.destInfo = async () => {
   hideBanner();
   const d = S.dest;
@@ -907,25 +1019,7 @@ actions.destInfo = async () => {
     body.querySelector('#pano').remove();
     return;
   }
-  // 사진
-  (async () => {
-    try {
-      let place = d.placeId ? d : null;
-      if (!place) {
-        place = await G.placeAt(key, d, d.name);
-        if (place && place.dist > 80) place = null;
-      }
-      const photos = place ? await G.placePhotos(key, place) : [];
-      const box = body.querySelector('#destPhotos');
-      if (!box?.isConnected) return;
-      box.innerHTML = photos.length
-        ? `<div class="photos">${photos.map((p) => `<figure><img src="${esc(p.url)}" loading="lazy" alt=""><figcaption>${p.credit ? `사진: ${esc(p.credit)}` : ''}</figcaption></figure>`).join('')}</div>`
-        : '<p class="muted">Google에 등록된 사진을 찾지 못했어요.</p>';
-    } catch (e) {
-      const box = body.querySelector('#destPhotos');
-      if (box?.isConnected) box.innerHTML = `<p class="muted">사진을 불러오지 못했어요: ${esc(e.message)}</p>`;
-    }
-  })();
+  loadPlacePhotos(body.querySelector('#destPhotos'), d);
   // 360°
   try {
     const pano = await G.findPanorama(key, d);
@@ -1298,6 +1392,7 @@ actions.settings = () => {
     <input type="number" name="sensitivity" value="${esc(s.sensitivity)}" step="0.1" min="0.5" max="2.5">
     <label class="check"><input type="checkbox" name="preferUnderground" ${s.preferUnderground !== false ? 'checked' : ''}> 지하 통로 우선 (바깥 길은 되도록 피함)</label>
     <label class="check"><input type="checkbox" name="avoidStairs" ${s.avoidStairs ? 'checked' : ''}> 계단 피하기 (캐리어·유모차: 엘리베이터·에스컬레이터 우선)</label>
+    <label class="check"><input type="checkbox" name="showSurface" ${s.showSurface ? 'checked' : ''}> 지하층에서도 지상 지도 보기 (끄면 지하 통로만 보여요. 지도 오른쪽 '지상' 버튼으로도 바꿀 수 있어요)</label>
     <label>배경지도</label>
     <select name="baseLayer"><option value="osm" ${s.baseLayer === 'osm' ? 'selected' : ''}>OpenStreetMap (키 필요 없음)</option><option value="google" ${s.baseLayer === 'google' ? 'selected' : ''}>Google (Map Tiles API 필요)</option></select>
     <div class="btns" style="display:flex;gap:6px;margin-top:16px"><button class="btn primary" type="submit">저장</button><button class="btn danger" type="button" data-act="clearKeys">키 지우기</button></div>
@@ -1318,11 +1413,13 @@ document.addEventListener('submit', (e) => {
   s.sensitivity = Math.min(2.5, Math.max(0.5, Number(f.get('sensitivity')) || 1));
   s.avoidStairs = f.get('avoidStairs') === 'on';
   s.preferUnderground = f.get('preferUnderground') === 'on';
+  s.showSurface = f.get('showSurface') === 'on';
   s.autoCalibrateStride = f.get('autoCalibrateStride') === 'on';
   s.baseLayer = String(f.get('baseLayer'));
   saveSettings(s);
   if (S.stepper) S.stepper.sensitivity = s.sensitivity;
   if (prevBase !== s.baseLayer || prevKey !== s.googleKey) setBaseLayer();
+  drawFloor();
   closeSheet();
   toast('저장했어요');
   if (S.route) computeRoute(true);
@@ -1337,6 +1434,12 @@ actions.clearKeys = () => {
   toast('키를 지웠어요');
 };
 
+$('btnSurface').onclick = () => {
+  S.settings.showSurface = !S.settings.showSurface;
+  saveSettings(S.settings);
+  drawFloor();
+  toast(S.settings.showSurface ? '지상 지도를 함께 보여 줘요' : '지하 지도만 보여 줘요');
+};
 $('btnCenter').onclick = () => {
   if (S.pos) { S.level = S.posLevel; map.setView([S.pos.lat, S.pos.lng], Math.max(map.getZoom(), 18)); redrawAll(); }
   else toast('아직 위치가 없어요');

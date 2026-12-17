@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS = {
   sensitivity: 1.0,
   avoidStairs: false,
   preferUnderground: true, // 지하·실내 통로 우선 (지상은 GPS가 되므로)
+  showSurface: false, // 지하층을 볼 때 지상 지도(배경)도 보여 줄지
   baseLayer: 'osm', // osm | google
   autoCalibrateStride: true,
   strideSamples: [], // 지상 GPS 보폭 학습 기록 { stride, dist, steps, at }
