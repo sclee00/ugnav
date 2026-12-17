@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '18 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '19 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -377,7 +377,7 @@ function poiToDest(p) {
 // ───────── 경로 그리기 ─────────
 function drawRoute() {
   routeLayer.clearLayers();
-  if (!S.route) return;
+  if (!S.route) { drawRefPair(S.level); return; }
   const lv = S.level;
   const here = [], other = [];
   for (const sg of S.route.segments) {
@@ -421,14 +421,18 @@ function drawRoute() {
     if (near) near.labels.push(label);
     else marks.push({ p: st.point, labels: [label] });
   }
-  // 확인할 간판(갈림길 카드)의 자리를 지도에 크게 표시
-  const lm = S.cp?.lm;
-  if (lm?.lat != null && (S.cp.level == null || S.cp.level === lv)) {
-    L.marker([lm.lat, lm.lng], {
-      interactive: false, zIndexOffset: 500,
-      icon: L.divIcon({ className: '', html: `<div class="cp-mark">👀 ${esc(lm.label)}</div>`, iconSize: null, iconAnchor: [-6, 14] }),
-    }).addTo(routeLayer);
+  // 갈림길 카드에 나온 간판들을 번호와 함께 지도에 표시
+  if (S.cp && (S.cp.level == null || S.cp.level === lv)) {
+    cpLandmarks(S.cp).forEach((lm, i) => {
+      if (lm?.lat == null) return;
+      L.circleMarker([lm.lat, lm.lng], { radius: 5, color: '#e37400', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
+      L.marker([lm.lat, lm.lng], {
+        interactive: false, zIndexOffset: 500 - i,
+        icon: L.divIcon({ className: '', html: `<div class="cp-mark"><b>${i + 1}</b> ${esc(lm.label)}</div>`, iconSize: null, iconAnchor: [-6, 14] }),
+      }).addTo(routeLayer);
+    });
   }
+  drawRefPair(lv);
   for (const m of marks) {
     L.circleMarker([m.p.lat, m.p.lng], { radius: 5, color: '#1a73e8', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
     L.marker([m.p.lat, m.p.lng], {
@@ -462,8 +466,10 @@ function redrawAll() {
 }
 
 // ───────── 아래 패널 ─────────
-function navMode() { return !!(S.route && S.tracking && S.pos); }
+let simRendering = false;
+function navMode() { return !!(S.route && (S.tracking || S.sim) && S.pos); }
 function updatePanel() {
+  if (S.sim && !simRendering) { simRendering = true; try { simRender(); } finally { simRendering = false; } }
   const h = S.heading;
   // 안내 중(경로 + 걸음 추적 + 위치)에는 화면을 단순하게: 큰 안내 한 장과 꼭 필요한 버튼만
   const nav = navMode();
@@ -496,7 +502,7 @@ function updatePanel() {
     box.hidden = false;
     $('instrIcon').textContent = S.cp ? '👀' : nx.kind === 'level' ? (nx.toLevel > nx.level ? '⬆️' : '⬇️') : nx.kind === 'arrive' ? '🏁' : nx.kind === 'turn' ? (nx.dir > 0 ? '↱' : '↰') : '↑';
     if (S.cp) {
-      $('instrText').textContent = S.cp.lm ? `${landmarkText(S.cp.lm)}이(가) 보이면 눌러 주세요` : '갈림길에 닿으면 눌러 주세요';
+      $('instrText').textContent = cpLandmarks(S.cp).length ? '갈림길 근처예요 · 보이는 간판을 골라 눌러 주세요' : '갈림길에 닿으면 눌러 주세요';
       $('instrSub').textContent = `거기서 ${S.cp.text.replace(/^.*앞에서 /, '')} · 눌러서 확인`;
     } else {
       const rem = nx.remaining ?? 0;
@@ -584,27 +590,22 @@ function setPosition(p, level, source) {
   hideBanner();
   S.holdAt = null;
   S.cp = null;
+  S.refPair = null;
+  let onRoute = false;
   if (S.route) {
     const pr = projectOnRoute(S.route, S.pos);
     if (!pr || pr.dist > 25 || (pr.level !== S.posLevel && pr.dist > 8)) {
+      strideFromFix(null, S.pos, false); // 경로 밖: 지난 확인 지점과의 직선거리로
       computeRoute(true);
+      onRoute = !!S.route;
     } else {
-      // 걸음 보정: 이전 위치 확인 뒤 걸은 걸음 수와 실제 진행 거리 비교
-      if (S.settings.autoCalibrateStride && S.lastFix && S.steps - S.lastFix.steps >= 20) {
-        const walked = Math.abs(pr.s - S.lastFix.progress);
-        const n = S.steps - S.lastFix.steps;
-        const measured = walked / n;
-        if (measured > 0.4 && measured < 1.0) {
-          S.settings.strideM = Math.round((stride() * 0.5 + measured * 0.5) * 100) / 100;
-          S.settings.strideSource = 'auto';
-          saveSettings(S.settings);
-          toast(`보폭을 ${S.settings.strideM}m로 다시 맞췄어요`);
-        }
-      }
+      // 보폭: 지난 확인 지점부터 경로를 따라 잰 거리 ÷ 그 사이 걸음 수
+      strideFromFix(pr.s, S.pos, true);
       S.progress = pr.s;
+      onRoute = true;
     }
-  }
-  S.lastFix = { progress: S.progress, steps: S.steps };
+  } else strideFromFix(null, S.pos, false);
+  markFix(onRoute);
   map.setView([p.lat, p.lng], Math.max(map.getZoom(), 18));
   if (!S.route && S.dest) computeRoute();
   else redrawAll();
@@ -655,7 +656,8 @@ function computeRoute(silent = false) {
   S.cp = null;
   S.cpDone = new Set();
   hideBanner();
-  S.lastFix = { progress: 0, steps: S.steps };
+  S.progress = 0;
+  markFix(true);
   if (!silent || S.recordRoute) saveRouteHistory(r);
   S.recordRoute = false;
   if (!silent) {
@@ -669,7 +671,6 @@ function computeRoute(silent = false) {
     } else toast(`경로: ${summarize(r)}${S.dest.level == null ? ' · 목적지 층은 추정' : ''}`, 4000);
   } else toast('경로를 다시 계산했어요');
   if (!S.tracking && !silent) autoStartTracking();
-  prefetchTurnPhotos(r);
   redrawAll();
 }
 
@@ -962,6 +963,7 @@ actions.signPick = (d) => {
   const q = ne && ne.edge.levels.includes(lv) ? ne.point : c.center;
   const label = c.picks.map((p) => `「${poiLabel(p.poi)}」`).join('·');
   setPosition(q, lv, c.picks.length > 1 ? `${label} 간판 사이` : `${label} 간판 근처`);
+  refFromSigns(c.picks.map((p) => p.poi), S.pos || q, lv);
 };
 document.addEventListener('submit', (e) => {
   if (e.target.id === 'signForm') {
@@ -980,6 +982,7 @@ actions.visionPick = (d) => {
   // 직접 고른 층을 가장 믿음
   const lv = S.chosenLevel ?? (!m.poi.levelGuessed ? (fl != null && m.poi.levels.includes(fl) ? fl : m.poi.levels[0]) : (fl ?? S.level));
   setPosition(m.poi, lv, `「${poiLabel(m.poi)}」 간판 근처`);
+  refFromSigns([m.poi], S.pos || m.poi, lv);
 };
 
 // ───────── 지도에서 위치·방향 찍기 ─────────
@@ -1214,100 +1217,314 @@ actions.hideBanner = () => hideBanner();
 // ───────── 갈림길 확인 카드 ─────────
 // 걸음 수만으로는 오차가 쌓이므로, 꺾는 곳마다 눈에 보이는 표지로 위치를 한 번 눌러 맞춤
 const CP_AHEAD = 6; // m: 갈림길 이만큼 앞에서 물어봄
-// ───────── 꺾는 곳 사진 ─────────
-// 지하 통로 사진은 Google에도 거의 없어서, 꺾는 곳 옆 표지(가게·출구)의 Google 사진으로 대신함.
-// 인터넷이 되는 동안(경로를 찾은 직후) 미리 받아 두고, 사진이 없거나 키·인터넷이 없으면 조용히 뺌.
-const TURN_PHOTO_MAX = 8; // 경로 하나에서 미리 찾는 꺾는 곳 수 (Google 호출을 줄이려고)
-const turnPhotoCache = new Map(); // lm.id → Promise<[{url, credit}]>
-function turnPhotos(lm) {
-  if (!lm || !S.settings.googleKey || !navigator.onLine) return Promise.resolve([]);
-  if (turnPhotoCache.has(lm.id)) return turnPhotoCache.get(lm.id);
-  const poi = poiById(lm.id);
-  // Google 검색은 간판에 적힌 원래 이름(일본어·영어)으로
-  const name = poi ? (poi.name || poi.nameJa || poi.nameEn || poi.brand || lm.label) : lm.label;
-  const pr = (async () => {
-    try {
-      const place = await G.placeAt(S.settings.googleKey, { lat: lm.lat, lng: lm.lng }, name);
-      if (!place || place.dist > 50) return [];
-      const photos = await G.placePhotos(S.settings.googleKey, place, 4);
-      // 사진 파일도 미리 받아 둠 (지하에서 인터넷이 끊겨도 보이게)
-      photos.slice(0, 2).forEach((ph) => { const im = new Image(); im.src = ph.url; });
-      return photos;
-    } catch (e) {
-      turnPhotoCache.delete(lm.id); // 실패는 기억하지 않음 (다음에 다시 시도)
-      return [];
-    }
-  })();
-  turnPhotoCache.set(lm.id, pr);
-  return pr;
+// ───────── 방향 말하기 ─────────
+// d: 바라보는 쪽에서 가야 할 쪽까지 각도 (오른쪽이 +)
+function relWord(d) {
+  d = ((d % 360) + 540) % 360 - 180;
+  const a = Math.abs(d);
+  const side = d > 0 ? '오른쪽' : '왼쪽';
+  const word = a <= 22.5 ? '정면' : a <= 67.5 ? `${side} 앞` : a <= 112.5 ? side : a <= 157.5 ? `${side} 뒤` : '뒤쪽';
+  let h = Math.round(((d + 360) % 360) / 30) % 12;
+  if (h === 0) h = 12;
+  return { word, clock: `${h}시 방향` };
 }
-function prefetchTurnPhotos(route) {
-  if (!S.settings.googleKey || !navigator.onLine || !route) return;
-  const lms = route.steps.filter((st) => st.kind === 'turn' && st.lm).map((st) => st.lm);
-  lms.slice(0, TURN_PHOTO_MAX).forEach((lm) => turnPhotos(lm));
+// 경로의 s 지점에서 앞으로(또는 지나온) 방향
+function routeBearAt(s, ahead = 12) {
+  const r = S.route;
+  if (!r) return null;
+  const a = pointAt(r, Math.max(0, Math.min(r.total, s)));
+  const b = pointAt(r, Math.max(0, Math.min(r.total, s + ahead)));
+  if (distance(a, b) < 2) return null;
+  return ahead > 0 ? bearing(a, b) : bearing(b, a);
 }
-function turnPhotoStrip(photos, lmId) {
-  return `<div class="turnPhotos">${photos.slice(0, 3).map((ph) => `<img src="${esc(ph.url)}" alt="" data-act="turnPhotoOpen" data-id="${esc(lmId)}">`).join('')}</div><div class="turnPhotoNote">꺾는 곳 옆 가게 사진 (Google)${photos[0]?.credit ? ` · ${esc(photos[0].credit)}` : ''}</div>`;
-}
-async function fillTurnPhoto(box, lm) {
-  if (!box || !lm) return;
-  const photos = await turnPhotos(lm);
-  if (!box.isConnected) return;
-  if (!photos.length) { box.remove(); return; }
-  box.innerHTML = turnPhotoStrip(photos, lm.id);
-}
-actions.turnPhotoOpen = (d) => {
-  const st = S.route?.steps.find((x) => x.lm?.id === d.id);
-  const lm = st?.lm;
-  if (!lm) return;
-  const body = openSheet(`${landmarkText(lm)} 사진`, `<p class="muted">${esc(st.text)}</p><div id="tpBox"><p class="muted"><span class="spinner"></span>사진 찾는 중…</p></div>
-    <p class="muted">지하 통로 사진은 Google에도 거의 없어서 꺾는 곳 옆 가게·출구의 사진을 보여 줘요. 가게 안이나 바깥에서 찍은 사진일 수 있어요.</p>`);
-  turnPhotos(lm).then((photos) => {
-    const box = body.querySelector('#tpBox');
-    if (!box?.isConnected) return;
-    box.innerHTML = photos.length
-      ? `<div class="photos">${photos.map((p) => `<figure><img src="${esc(p.url)}" loading="lazy" alt=""><figcaption>${p.credit ? `사진: ${esc(p.credit)}` : ''}</figcaption></figure>`).join('')}</div>`
-      : `<p class="muted">${S.settings.googleKey ? 'Google에 이 가게 사진이 없어요.' : '사진은 Google API 키가 있어야 보여요 (메뉴 → 설정).'}</p>`;
-  });
-};
 
+// ───────── 갈림길 카드: 보이는 간판 고르기 ─────────
+function cpLandmarks(cp) {
+  return cp.lms?.length ? cp.lms : cp.lm ? [cp.lm] : [];
+}
 function showCheckpoint(cp, longWait = false) {
   const turn = cp.text.replace(/^.*앞에서 /, '');
-  const q = cp.lm ? `${esc(landmarkText(cp.lm))}${cp.lm.type ? ` <span class="muted">(${esc(cp.lm.type)})</span>` : ''}이(가) 보이나요?` : '꺾어지는 갈림길이 보이나요?';
-  showBanner(`${longWait ? '<b>한참 걸었는데 아직이에요. 혹시 지나쳤나요?</b><br>' : ''}<b>${q}</b><br>거기서 ${esc(turn)}
-    ${cp.lm && S.settings.googleKey ? '<div id="cpPhotoBox" class="turnPhotoBox"></div>' : ''}
-    <div class="row"><button class="primary" data-act="cpHere">보여요 · 여기예요</button><button data-act="cpNotYet">아직</button><button data-act="cpPhoto">📷 간판</button></div>`);
-  if (cp.lm) fillTurnPhoto($('cpPhotoBox'), cp.lm);
+  const head = longWait ? '<b>한참 걸었는데 아직이에요. 혹시 지나쳤나요?</b><br>' : '';
+  const lms = cpLandmarks(cp);
+  if (!lms.length) {
+    showBanner(`${head}<b>꺾어지는 갈림길이 보이나요?</b><br>거기서 ${esc(turn)}
+      <div class="row"><button class="primary" data-act="cpHere">보여요 · 여기예요</button><button data-act="cpNotYet">아직</button><button data-act="cpPhoto">다른 간판</button></div>`);
+  } else {
+    const inB = cp.inBear ?? routeBearAt(cp.at, -10);
+    const items = lms.map((lm, i) => {
+      const d = distance(cp.point, lm);
+      const where = d < 4 ? '꺾는 곳 바로 옆' : inB != null ? `가는 방향 ${relWord(angleDiff(inB, bearing(cp.point, lm))).word} ${fmtDist(d)}` : `꺾는 곳에서 ${fmtDist(d)}`;
+      return `<button class="lmItem" data-act="cpSee" data-i="${i}"><span class="lmNum">${i + 1}</span><span class="lmTxt"><b>${esc(landmarkText(lm))}</b><small>${esc([lm.type, where].filter(Boolean).join(' · '))}</small></span></button>`;
+    }).join('');
+    showBanner(`${head}<b>갈림길 근처예요. 이 중 보이는 게 있으면 눌러 주세요</b><div class="bsub">그걸 기준으로 갈 방향을 알려 드려요 · 지도의 번호와 같아요 (거기서 ${esc(turn)})</div>
+      <div class="lmList">${items}</div>
+      <div class="row"><button data-act="cpNotYet">아직 안 보여요</button><button data-act="cpHere">갈림길만 보여요</button><button data-act="cpPhoto">다른 간판</button></div>`);
+  }
   drawRoute();
   updatePanel();
 }
-function calibrateStrideTo(progress) {
-  if (!S.settings.autoCalibrateStride || !S.lastFix || S.steps - S.lastFix.steps < 20) return;
-  const walked = Math.abs(progress - S.lastFix.progress);
-  const measured = walked / (S.steps - S.lastFix.steps);
-  if (measured > 0.4 && measured < 1.0) {
-    S.settings.strideM = Math.round((stride() * 0.5 + measured * 0.5) * 100) / 100;
-    S.settings.strideSource = 'auto';
-    saveSettings(S.settings);
-    toast(`위치를 맞췄어요 · 보폭 ${S.settings.strideM}m로 보정`);
-    return true;
-  }
+
+// ───────── 시뮬레이션: 경로를 가상으로 걷기 ─────────
+// 가상의 사람이 '실제 보폭'으로 경로를 따라 걷고, 앱은 그 걸음 수만 받아 평소처럼 안내함.
+// 사람은 갈림길(확인 전)과 층 이동 지점에서 멈춰 기다림. 회색 점이 가상의 실제 위치.
+const SIM_SPEEDS = [1, 2, 4, 8];
+actions.simStart = () => {
+  closeSheet();
+  if (S.sim) { simStop(); toast('시뮬레이션을 끝냈어요'); return; }
+  if (!S.route || !S.pos) { toast('먼저 출발 위치와 목적지를 정해 경로를 만들어 주세요. 그 경로를 가상으로 걸어요', 4500); return; }
+  if (S.tracking) stopTracking();
+  S.sim = { p: S.progress, stride: Math.round((stride() + 0.06) * 100) / 100, speed: 1, running: true, wait: null, timer: null };
+  simSchedule();
+  simRender();
+  updatePanel();
+  toast('시뮬레이션 시작: 실제 보폭을 앱 보폭보다 6cm 길게 두었어요. 갈림길에서 간판을 고르면 보폭이 다시 계산돼요', 5000);
+};
+function simSchedule() {
+  const sim = S.sim;
+  if (!sim) return;
+  clearInterval(sim.timer);
+  sim.timer = sim.running ? setInterval(simTick, Math.round(500 / sim.speed)) : null;
 }
-actions.cpHere = () => {
-  const cp = S.cp;
+function simStop() {
+  if (!S.sim) return;
+  clearInterval(S.sim.timer);
+  S.sim = null;
+  if (simMarker) { simMarker.remove(); simMarker = null; }
+  $('simBar').hidden = true;
+  updatePanel();
+}
+// 가상의 사람이 멈춰야 할 다음 지점 (확인 안 한 갈림길, 아직 안 한 층 이동)
+function simNextBlock(p) {
+  const r = S.route;
+  return r.steps.find((x) => x.at > p - 0.01 && (
+    (x.kind === 'turn' && x.at > 12 && x.at < r.total - 8 && !S.cpDone?.has(x.at)) ||
+    (x.kind === 'level' && S.progress <= x.at + 0.01)));
+}
+function simTick(force = false) {
+  const sim = S.sim;
+  if (!sim) return;
+  if (!S.route) { simStop(); return; }
+  const r = S.route;
+  if (!force && !sim.running) return;
+  const blk = simNextBlock(sim.p);
+  if (blk && sim.p >= blk.at - 0.01) {
+    sim.p = blk.at;
+    // 사람이 먼저 왔는데 앱의 점이 아직 뒤면 'early': 카드를 먼저 열어 맞춤
+    sim.wait = blk.kind === 'level' ? (S.holdAt ? 'level' : 'earlyLevel') : (S.cp && S.cp.at === blk.at ? 'card' : 'early');
+    simRender();
+    return false;
+  }
+  // 층 이동을 마쳤으면 사람도 그 끝으로
+  if (S.progress > sim.p + 1 && r.steps.some((x) => x.kind === 'level' && x.at >= sim.p - 0.01 && x.at < S.progress)) sim.p = S.progress;
+  if (sim.p >= r.total - 0.3) { sim.wait = 'arrived'; sim.running = false; simSchedule(); simRender(); return false; }
+  sim.p = Math.min(r.total, blk ? Math.min(sim.p + sim.stride, blk.at) : sim.p + sim.stride);
+  sim.wait = null;
+  onStep();
+  simRender();
+  return true;
+}
+let simMarker = null;
+function simRender() {
+  const sim = S.sim;
+  const bar = $('simBar');
+  if (!sim || !S.route) { bar.hidden = true; return; }
+  const pt = pointAt(S.route, sim.p);
+  const err = S.pos ? distance(pt, S.pos) : 0;
+  const icon = L.divIcon({ className: '', html: '<div class="sim-dot" title="실제 위치(가상)"></div>', iconSize: [18, 18], iconAnchor: [9, 9] });
+  if (pt.level === S.level) {
+    if (!simMarker) simMarker = L.marker([pt.lat, pt.lng], { icon, interactive: false, zIndexOffset: 900 }).addTo(markLayer);
+    else simMarker.setLatLng([pt.lat, pt.lng]);
+  } else if (simMarker) { simMarker.remove(); simMarker = null; }
+  const blk = simNextBlock(sim.p);
+  const msg = {
+    card: '가상의 사람이 갈림길에 왔어요. 카드에서 보이는 간판을 골라 주세요',
+    early: '가상의 사람은 갈림길에 왔는데 앱의 점은 아직 뒤예요. 카드를 열어 맞춰 보세요',
+    level: '가상의 사람이 층 이동을 마쳤어요. 위 카드에서 도착을 눌러 주세요',
+    earlyLevel: '가상의 사람은 층 이동하는 곳에 왔는데 앱의 점은 아직 뒤예요. 여기 왔다고 알려 맞춰 보세요',
+    arrived: '가상의 사람이 목적지에 왔어요',
+  }[sim.wait] || (blk ? `다음 ${blk.kind === 'level' ? '층 이동' : '갈림길'}까지 실제로 ${fmtDist(Math.max(0, blk.at - sim.p))}` : `도착까지 실제로 ${fmtDist(Math.max(0, S.route.total - sim.p))}`);
+  bar.hidden = false;
+  bar.innerHTML = `<div class="simHead">🧪 시뮬레이션 · 실제 보폭 <b>${sim.stride.toFixed(2)}m</b> (앱 ${stride().toFixed(2)}m) · 점과 실제 차이 <b>${fmtDist(err)}</b></div>
+    <div class="simMsg">${esc(msg)}${sim.wait === 'early' && blk ? ` <button class="linkBtn" data-act="simEarly" data-at="${blk.at}">갈림길 카드 열기</button>` : ''}${sim.wait === 'earlyLevel' && blk ? ` <button class="linkBtn" data-act="levelEarly" data-at="${blk.at}">층 이동하는 곳에 왔어요</button>` : ''}</div>
+    <div class="simBtns">
+      <button data-act="simToggle">${sim.running ? '⏸ 멈춤' : '▶ 걷기'}</button>
+      <button data-act="simSpeed">${sim.speed}배속</button>
+      <button data-act="simStep10">+10걸음</button>
+      <button data-act="simStride" data-d="-0.02">보폭−</button>
+      <button data-act="simStride" data-d="0.02">보폭+</button>
+      <button data-act="simStart">끝</button>
+    </div>`;
+}
+actions.simToggle = () => {
+  if (!S.sim) return;
+  S.sim.running = !S.sim.running;
+  if (S.sim.running && S.sim.wait === 'arrived') S.sim.wait = null;
+  simSchedule();
+  simRender();
+};
+actions.simSpeed = () => {
+  if (!S.sim) return;
+  S.sim.speed = SIM_SPEEDS[(SIM_SPEEDS.indexOf(S.sim.speed) + 1) % SIM_SPEEDS.length];
+  simSchedule();
+  simRender();
+};
+actions.simStep10 = () => { for (let i = 0; i < 10; i++) if (simTick(true) === false) break; };
+actions.simStride = (d) => {
+  if (!S.sim) return;
+  S.sim.stride = Math.min(1.1, Math.max(0.4, Math.round((S.sim.stride + Number(d.d)) * 100) / 100));
+  simRender();
+};
+actions.simEarly = (d) => {
+  const st = S.route?.steps.find((x) => Math.abs(x.at - Number(d.at)) < 0.01);
+  if (!st) return;
+  S.cp = st;
+  S.cpExtra = 0;
+  showCheckpoint(st);
+  if (S.sim?.wait === 'early') S.sim.wait = 'card';
+  simRender();
+};
+
+// ───────── 보폭: 확인한 두 지점 사이 거리 ÷ 그 사이 걸음 수 ─────────
+const STRIDE_LOG_MAX = 5;
+function markFix(onRoute) {
+  S.lastFix = { progress: S.progress, steps: S.steps, pos: S.pos ? { lat: S.pos.lat, lng: S.pos.lng } : null, onRoute: !!onRoute };
+}
+// dist: 두 확인 지점 사이 실제 거리(m), n: 그 사이 걸음 수
+function recordStride(dist, n, how) {
+  if (!S.settings.autoCalibrateStride || !(n >= 15) || !(dist > 0)) return false;
+  const m = dist / n;
+  if (m < 0.35 || m > 1.1) return false;
+  const log = (S.settings.strideLog || []).concat({ d: Math.round(dist * 10) / 10, n, how, t: Date.now() }).slice(-STRIDE_LOG_MAX);
+  const D = log.reduce((x, e) => x + e.d, 0);
+  const N = log.reduce((x, e) => x + e.n, 0);
+  S.settings.strideLog = log;
+  S.settings.strideM = Math.round((D / N) * 100) / 100;
+  S.settings.strideSource = 'auto';
+  saveSettings(S.settings);
+  toast(`보폭 ${S.settings.strideM}m = ${Math.round(D)}m ÷ ${N}걸음${log.length > 1 ? ` (최근 ${log.length}구간 합)` : ''}`, 4000);
+  return true;
+}
+// 지난 확인 지점부터 이번 지점까지: 둘 다 경로 위면 경로를 따라 잰 거리, 아니면 직선거리
+function strideFromFix(progress, pos, onRoute) {
+  const f = S.lastFix;
+  if (!f) return false;
+  const n = S.steps - f.steps;
+  if (f.onRoute && onRoute) return recordStride(Math.abs(progress - f.progress), n, '경로');
+  if (f.pos && pos) return recordStride(distance(f.pos, pos), n, '직선');
+  return false;
+}
+
+function confirmCheckpoint(cp, source) {
   hideBanner();
-  if (!cp || !S.route) return;
-  if (!calibrateStrideTo(cp.at)) toast('위치를 맞췄어요');
+  if (!cp || !S.route) return false;
+  const pt0 = pointAt(S.route, cp.at);
+  if (!strideFromFix(cp.at, pt0, true)) toast('위치를 맞췄어요');
   S.progress = cp.at;
   S.cpDone.add(cp.at);
   S.cp = null;
   const pt = pointAt(S.route, S.progress);
   S.pos = { lat: pt.lat, lng: pt.lng };
-  S.posSource = cp.lm ? `「${cp.lm.label}」 앞 (확인)` : '갈림길 (확인)';
-  S.lastFix = { progress: S.progress, steps: S.steps };
+  S.posSource = source;
+  markFix(true);
   map.panTo([pt.lat, pt.lng]);
   redrawAll();
+  return true;
+}
+actions.cpHere = () => {
+  const cp = S.cp;
+  if (!confirmCheckpoint(cp, '갈림길 (확인)')) return;
+  const go = routeBearAt(cp.at + 0.5);
+  const inB = cp.inBear ?? routeBearAt(cp.at, -10);
+  if (go != null && inB != null) {
+    const r = relWord(angleDiff(inB, go));
+    toast(`걸어온 방향 기준 ${r.word === '정면' ? '그대로 앞으로' : `${r.word}(${r.clock})으로`} 가세요`, 3500);
+  }
 };
+actions.cpSee = (d) => {
+  const cp = S.cp;
+  const lm = cp && cpLandmarks(cp)[Number(d.i)];
+  if (!lm) return;
+  if (!confirmCheckpoint(cp, `「${lm.label}」 보고 확인`)) return;
+  const dd = distance(cp.point, lm);
+  const facing = dd >= 4 ? bearing(cp.point, lm) : (cp.inBear ?? routeBearAt(cp.at, -10));
+  setRefPair({
+    kind: 'one', near: dd < 4, level: cp.level,
+    a: { lat: cp.point.lat, lng: cp.point.lng, label: '꺾는 곳' },
+    b: { lat: lm.lat, lng: lm.lng, label: lm.label },
+    from: cp.point, facing, go: routeBearAt(cp.at + 0.5), until: cp.at + 30,
+  });
+};
+actions.cpEarly = (d) => {
+  const st = S.route?.steps[Number(d.i)];
+  if (!st) return;
+  closeSheet();
+  S.cp = st;
+  S.cpExtra = 0;
+  showCheckpoint(st);
+};
+
+// ───────── 두 지점 기준 방향 (지도에 두 지점·직선·갈 방향 화살표) ─────────
+function refText(rp) {
+  if (rp.go == null || rp.facing == null) return null;
+  const r = relWord(angleDiff(rp.facing, rp.go));
+  const look = rp.kind === 'pair' ? `「${rp.a.label}」에서 「${rp.b.label}」 쪽을 바라볼 때`
+    : rp.near ? `「${rp.b.label}」 앞에서 걸어온 방향을 바라볼 때` : `「${rp.b.label}」 쪽을 바라보고`;
+  if (r.word === '정면') return `${look} 그쪽으로 곧장 가세요`;
+  if (r.word === '뒤쪽') return `${look} 뒤로 돌아서 가세요 (6시 방향)`;
+  return `${look} ${r.word}(${r.clock})으로 가세요`;
+}
+function setRefPair(rp) {
+  S.refPair = rp;
+  const txt = refText(rp);
+  rp.text = txt;
+  showBanner(`<b>🧭 ${esc(txt || (rp.kind === 'pair' ? `「${rp.a.label}」과 「${rp.b.label}」을 지도에 표시했어요` : `「${rp.b.label}」을 지도에 표시했어요`))}</b>
+    <div class="bsub">${rp.kind === 'pair' ? '두 간판' : '지금 자리와 간판'}을 잇는 선(보라)${txt ? '과 갈 방향(초록 화살표)' : ''}을 지도에 그렸어요.${txt ? '' : ' 목적지를 정하면 갈 방향도 알려 드려요.'}</div>
+    <div class="row"><button class="primary" data-act="refOk">알겠어요</button></div>`);
+  if (rp.level != null && rp.level !== S.level) { S.level = rp.level; }
+  redrawAll();
+  const pts = [[rp.a.lat, rp.a.lng], [rp.b.lat, rp.b.lng], [rp.from.lat, rp.from.lng]];
+  if (rp.go != null) { const tip = offset(rp.from, rp.go, 20); pts.push([tip.lat, tip.lng]); }
+  map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [30, 150], paddingBottomRight: [70, 260], maxZoom: 20 });
+}
+actions.refOk = () => { hideBanner(); };
+function drawRefPair(lv) {
+  const rp = S.refPair;
+  if (!rp) return;
+  if (rp.until != null && S.progress > rp.until) { S.refPair = null; return; }
+  if (rp.level != null && rp.level !== lv) return;
+  const A = [rp.a.lat, rp.a.lng], B = [rp.b.lat, rp.b.lng];
+  L.polyline([A, B], { color: '#8e24aa', weight: 4, opacity: 0.9, dashArray: '2 8', lineCap: 'round', interactive: false, pane: 'routePane' }).addTo(routeLayer);
+  const mk = (p, html) => L.marker(p, { interactive: false, zIndexOffset: 600, icon: L.divIcon({ className: '', html, iconSize: null, iconAnchor: [-6, 12] }) }).addTo(routeLayer);
+  for (const [p, lab, tag] of [[A, rp.a.label, rp.kind === 'pair' ? 'A' : '●'], [B, rp.b.label, rp.kind === 'pair' ? 'B' : '👀']]) {
+    L.circleMarker(p, { radius: 6, color: '#8e24aa', weight: 3, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
+    mk(p, `<div class="ref-mark">${tag} ${esc(lab)}</div>`);
+  }
+  if (rp.go != null) {
+    const tip = offset(rp.from, rp.go, 18);
+    L.polyline([[rp.from.lat, rp.from.lng], [tip.lat, tip.lng]], { color: '#188038', weight: 7, opacity: 0.95, interactive: false, pane: 'routePane' }).addTo(routeLayer);
+    L.marker([tip.lat, tip.lng], { interactive: false, zIndexOffset: 650, icon: L.divIcon({ className: '', html: `<div class="ref-arrow" style="transform:rotate(${Math.round(rp.go)}deg)">▲</div>`, iconSize: [24, 24], iconAnchor: [12, 12] }) }).addTo(routeLayer);
+  }
+}
+// 간판으로 위치를 잡은 뒤: 두 간판(또는 지금 자리와 간판)을 기준으로 갈 방향
+function refFromSigns(pois, q, lv) {
+  if (!pois.length) return;
+  const go = S.route ? routeBearAt(S.progress) : null;
+  if (pois.length >= 2) {
+    let best = [pois[0], pois[1]], bd = -1;
+    for (let i = 0; i < pois.length; i++) for (let j = i + 1; j < pois.length; j++) {
+      const dd = distance(pois[i], pois[j]);
+      if (dd > bd) { bd = dd; best = [pois[i], pois[j]]; }
+    }
+    const [A, B] = best;
+    setRefPair({ kind: 'pair', level: lv, a: { lat: A.lat, lng: A.lng, label: poiLabel(A) }, b: { lat: B.lat, lng: B.lng, label: poiLabel(B) },
+      from: q, facing: bd >= 3 ? bearing(A, B) : null, go, until: S.route ? S.progress + 30 : null });
+  } else {
+    const B = pois[0];
+    const dd = distance(q, B);
+    setRefPair({ kind: 'one', near: dd < 4, level: lv, a: { lat: q.lat, lng: q.lng, label: '지금 여기' }, b: { lat: B.lat, lng: B.lng, label: poiLabel(B) },
+      from: q, facing: dd >= 4 ? bearing(q, B) : (S.route ? routeBearAt(S.progress, -10) : null), go, until: S.route ? S.progress + 30 : null });
+  }
+}
 actions.cpNotYet = () => {
   hideBanner();
   toast('보이면 아래 안내를 눌러 주세요. 그때까지 점은 갈림길 앞에서 기다려요', 3500);
@@ -1331,8 +1548,27 @@ actions.levelDone = () => {
   S.pos = { lat: pt.lat, lng: pt.lng };
   S.posLevel = st.toLevel;
   S.level = st.toLevel;
-  S.lastFix = { progress: S.progress, steps: S.steps };
+  markFix(true);
   redrawAll();
+};
+// 점이 닿기 전에 사람이 먼저 계단·승강기 앞에 옴: 여기까지 거리 ÷ 걸음으로 보폭도 계산
+actions.levelEarly = (d) => {
+  const r = S.route;
+  const st = r?.steps.find((x) => x.kind === 'level' && Math.abs(x.at - Number(d.at)) < 0.01);
+  if (!st || S.holdAt) return;
+  closeSheet();
+  const pt0 = pointAt(r, st.at);
+  strideFromFix(st.at, pt0, true);
+  if (S.cp && S.cp.at <= st.at) { S.cpDone.add(S.cp.at); S.cp = null; }
+  S.progress = st.at;
+  S.holdAt = st;
+  S.pos = { lat: pt0.lat, lng: pt0.lng };
+  S.posSource = '층 이동하는 곳 확인';
+  markFix(true);
+  map.panTo([pt0.lat, pt0.lng]);
+  redrawAll();
+  showBanner(`<b>${esc(st.text)}</b><br>다 이동했으면 알려 주세요.<div class="row"><button class="primary" data-act="levelDone">${levelName(st.toLevel)} 도착</button><button data-act="levelNotYet">아직</button></div>`);
+  if (S.sim) { if (S.sim.wait === 'earlyLevel' && Math.abs(S.sim.p - st.at) < 0.5) S.sim.wait = 'level'; simRender(); }
 };
 actions.levelNotYet = () => {
   hideBanner();
@@ -1350,9 +1586,8 @@ $('instruction').onclick = () => {
       ${c.reasons.length ? `<div class="s">추정 이유: ${esc(c.reasons.join(', '))} (지도에 주황 점선)</div>` : '<div class="s">모든 구간이 층 정보가 있는 통로 데이터로 이어져요.</div>'}
       ${S.dest?.level == null ? '<div class="s">목적지 층은 추정이에요.</div>' : ''}
       ${S.pos && S.dest ? `<div class="s"><a href="${esc(G.googleDirectionsLink(S.pos, S.dest))}" target="_blank" rel="noopener">구글 길찾기로 비교하기</a> (지하 통로는 구글도 부정확할 수 있어요)</div>` : ''}</div>`;
-    openSheet('경로 안내', `${confHtml}<ul class="list">${S.route.steps.map((st, i) => `<li><div class="t">${esc(st.text)}</div><div class="s">약 ${Math.max(1, Math.round(st.at / stride()))}걸음째 (${fmtDist(st.at)}) · ${levelName(st.level)}${st.kind === 'turn' && st.lm && S.settings.googleKey ? ` · <button class="linkBtn" data-act="turnPhotoOpen" data-id="${esc(st.lm.id)}">📷 사진</button>` : ''}</div>${st.kind === 'turn' && st.lm && S.settings.googleKey ? `<div class="turnPhotoBox stepPhoto" data-step="${i}"></div>` : ''}</li>`).join('')}</ul>
+    openSheet('경로 안내', `${confHtml}<ul class="list">${S.route.steps.map((st, i) => `<li><div class="t">${esc(st.text)}</div><div class="s">약 ${Math.max(1, Math.round(st.at / stride()))}걸음째 (${fmtDist(st.at)}) · ${levelName(st.level)}${st.kind === 'turn' && !S.cpDone?.has(st.at) && st.at > S.progress - 1 && S.cp?.at !== st.at ? ` · <button class="linkBtn" data-act="cpEarly" data-i="${i}">이 갈림길에 왔어요</button>` : ''}${st.kind === 'level' && S.holdAt?.at !== st.at && st.at > S.progress + 1 ? ` · <button class="linkBtn" data-act="levelEarly" data-at="${st.at}">층 이동하는 곳에 왔어요</button>` : ''}</div></li>`).join('')}</ul>
       <div class="btns"><button class="btn" data-act="reroute">지금 위치에서 다시 계산</button><button class="btn danger" data-act="clearRoute">안내 끝내기</button></div>`);
-    document.querySelectorAll('.stepPhoto').forEach((box) => fillTurnPhoto(box, S.route.steps[+box.dataset.step]?.lm));
   } else {
     const g = nextStepGuide();
     if (g?.act === 'menu') $('btnMenu').click();
@@ -1363,7 +1598,7 @@ $('instruction').onclick = () => {
   }
 };
 actions.reroute = () => { closeSheet(); computeRoute(); };
-actions.clearRoute = () => { closeSheet(); S.route = null; S.holdAt = null; S.cp = null; hideBanner(); redrawAll(); };
+actions.clearRoute = () => { closeSheet(); simStop(); S.route = null; S.holdAt = null; S.cp = null; S.refPair = null; hideBanner(); redrawAll(); };
 
 // 자유 모드: 방향 + 보폭으로 이동하고 가까운 통로에 붙임
 let warnedNoHeading = false;
@@ -1669,6 +1904,7 @@ $('btnMenu').onclick = () => {
         <div class="btns"><button class="btn" data-act="gps">GPS로 한 번 위치 잡기</button></div></li>
       <li><div class="t">보폭 · 지금 ${stride().toFixed(2)}m (${strideSourceText()})</div><div class="s">걸음 수로 위치를 셀 때 쓰는 한 걸음 길이예요. 숫자로 직접 정하거나, GPS가 잘 잡히는 밖에서 100m 이상 걸어 배우게 할 수 있어요.${(S.settings.strideSamples || []).length ? ` GPS로 ${S.settings.strideSamples.length}번 학습했어요.` : ''}</div>
         <div class="btns"><button class="btn primary" data-act="strideSet">직접 정하기</button><button class="btn" data-act="strideCal">GPS로 맞추기 (지상)</button></div></li>
+      <li><div class="t">🧪 시뮬레이션 (걷지 않고 시험)</div><div class="s">만든 경로를 가상으로 걸어 봐요. 갈림길 카드·간판 고르기·층 이동·보폭 계산을 집에서 시험할 수 있어요</div><div class="btns"><button class="btn" data-act="simStart">${S.sim ? '시뮬레이션 끝내기' : '시작'}</button></div></li>
       <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
     </ul>
     <p class="muted">지도 데이터 © OpenStreetMap 기여자 · 사진/360° © Google 및 촬영자 · 앱 버전 ${APP_VERSION}</p>`);
@@ -1693,7 +1929,7 @@ actions.gps = () => {
 function strideSourceText() {
   const s = S.settings;
   if (!(s.strideM > 0.3)) return `키 ${s.heightCm || 170}cm로 계산`;
-  return { manual: '직접 정함', gps: 'GPS로 학습', auto: '걸으면서 보정됨' }[s.strideSource] || '저장된 값';
+  return { manual: '직접 정함', gps: 'GPS로 학습', auto: '확인 지점 사이 거리 ÷ 걸음으로 계산' }[s.strideSource] || '저장된 값';
 }
 actions.strideSet = () => {
   const s = S.settings;
@@ -1718,7 +1954,8 @@ actions.strideSet = () => {
       <button type="button" class="btn" data-act="strideCompute">계산</button>
     </div>
     <div class="help">예: 승강장 표시, 보도블록 줄 수처럼 길이를 아는 곳을 세며 걸어 보세요. 20m 이상이면 더 정확해요.${S.steps ? ` 걸음 추적이 센 걸음: 지금까지 ${S.steps}걸음.` : ''}</div>
-    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 걸으면서 자동 보정 (간판·갈림길 확인 때 조금씩 고쳐요. 끄면 이 값을 그대로 써요)</label>
+    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 걸으면서 자동 계산 (간판·갈림길로 위치를 확인할 때마다, 지난 확인 지점과의 거리 ÷ 그 사이 걸음 수. 끄면 이 값을 그대로 써요)</label>
+    ${s.strideLog?.length ? `<div class="help"><b>최근 계산</b> (최근 ${s.strideLog.length}구간을 합쳐 씀)<br>${s.strideLog.map((e) => `${e.d}m ÷ ${e.n}걸음 = ${(e.d / e.n).toFixed(2)}m (${esc(e.how === '경로' ? '경로를 따라 잰 거리' : '직선거리')})`).join('<br>')}<br>합계 ${Math.round(s.strideLog.reduce((x, e) => x + e.d, 0))}m ÷ ${s.strideLog.reduce((x, e) => x + e.n, 0)}걸음</div>` : ''}
     <div class="btns" style="display:flex;gap:6px;margin-top:14px;flex-wrap:wrap">
       <button class="btn primary" type="submit">저장</button>
       <button class="btn" type="button" data-act="strideCal">GPS로 맞추기 (지상)</button>
@@ -1745,6 +1982,7 @@ actions.strideCompute = () => {
 actions.strideReset = () => {
   S.settings.strideM = 0;
   S.settings.strideSource = '';
+  S.settings.strideLog = []; // 새 기준: 지난 계산 기록은 버림
   saveSettings(S.settings);
   updatePanel();
   toast(`키로 계산한 보폭 ${stride().toFixed(2)}m를 써요`);
@@ -1758,9 +1996,10 @@ document.addEventListener('submit', (e) => {
   if (!(v >= 0.3 && v <= 1.2)) { toast('보폭은 0.30~1.20m 사이로 넣어 주세요'); return; }
   S.settings.strideM = Math.round(v * 100) / 100;
   S.settings.strideSource = 'manual';
+  S.settings.strideLog = []; // 새 기준: 지난 계산 기록은 버림
   S.settings.autoCalibrateStride = f.get('autoCalibrateStride') === 'on';
   saveSettings(S.settings);
-  S.lastFix = S.pos ? { progress: S.progress, steps: S.steps } : S.lastFix; // 새 보폭부터 다시 셈
+  if (S.pos) markFix(!!S.route); // 새 보폭부터 다시 셈
   closeSheet();
   updatePanel();
   toast(`보폭을 ${S.settings.strideM.toFixed(2)}m로 정했어요${S.settings.autoCalibrateStride ? '' : ' (자동 보정 꺼짐)'}`);
@@ -1848,6 +2087,7 @@ actions.strideCalSave = () => {
   S.settings.strideSamples = samples;
   S.settings.strideM = averageStride(samples);
   S.settings.strideSource = 'gps';
+  S.settings.strideLog = []; // 새 기준: 지난 계산 기록은 버림
   saveSettings(S.settings);
   updatePanel();
   openSheet('지상에서 보폭 맞추기', `<p>보폭을 <b>${S.settings.strideM.toFixed(2)}m</b>로 저장했어요.</p>
@@ -1859,6 +2099,7 @@ actions.strideCalClear = () => {
   S.settings.strideSamples = [];
   S.settings.strideM = 0;
   S.settings.strideSource = '';
+  S.settings.strideLog = []; // 새 기준: 지난 계산 기록은 버림
   saveSettings(S.settings);
   updatePanel();
   actions.strideCal();
@@ -1886,7 +2127,7 @@ actions.settings = () => {
     <label>보폭 (m) — 0이면 키로 계산</label>
     <input type="number" name="strideM" value="${esc(s.strideM)}" step="0.01" min="0" max="1.2" inputmode="decimal">
     <div class="help">지금 쓰는 보폭: ${stride().toFixed(2)}m (${strideSourceText()}). <a href="#" data-act="strideSet">거리와 걸음 수로 계산하기</a></div>
-    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 걸으면서 보폭 자동 보정 (끄면 정한 값을 그대로 써요)</label>
+    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 걸으면서 보폭 자동 계산 (확인한 두 지점 사이 거리 ÷ 걸음 수. 끄면 정한 값을 그대로 써요)</label>
     <label>걸음 감지 민감도 (작을수록 예민)</label>
     <input type="number" name="sensitivity" value="${esc(s.sensitivity)}" step="0.1" min="0.5" max="2.5">
     <label class="check"><input type="checkbox" name="preferUnderground" ${s.preferUnderground !== false ? 'checked' : ''}> 지하 통로 우선 (바깥 길은 되도록 피함)</label>
@@ -1909,7 +2150,7 @@ document.addEventListener('submit', (e) => {
   s.geminiModel = String(f.get('geminiModel') || 'gemini-2.5-flash').trim();
   s.heightCm = Number(f.get('heightCm')) || 170;
   const newStride = Number(f.get('strideM')) || 0;
-  if (Math.abs(newStride - (s.strideM || 0)) > 0.001) s.strideSource = newStride > 0.3 ? 'manual' : '';
+  if (Math.abs(newStride - (s.strideM || 0)) > 0.001) { s.strideSource = newStride > 0.3 ? 'manual' : ''; s.strideLog = []; }
   s.strideM = newStride;
   s.sensitivity = Math.min(2.5, Math.max(0.5, Number(f.get('sensitivity')) || 1));
   s.avoidStairs = f.get('avoidStairs') === 'on';

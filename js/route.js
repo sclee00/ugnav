@@ -285,6 +285,33 @@ export function landmarkText(lm) {
 }
 
 /**
+ * 갈림길 근처의 표지 여러 개 (갈림길 카드에서 "이 중 보이는 것" 고르기용).
+ * 하나만 고르면 그게 안 보일 때가 많아서, 가까운 순(출구·역은 앞쪽)으로 n개를 이름이 겹치지 않게 고름.
+ */
+export function nearbyLandmarks(area, p, level, maxDist = 30, n = 5) {
+  const cand = [];
+  for (const poi of area.pois) {
+    if (!poi.name && !poi.ref && !poi.nameEn) continue;
+    if (level != null && !poi.levelGuessed && !poi.levels.includes(level)) continue;
+    const d = distance(p, poi);
+    if (d > maxDist) continue;
+    const exit = (poi.type || '').includes('출입구') || poi.type === '역';
+    cand.push({ poi, d, score: d - (exit ? 10 : 0) - (poi.levelGuessed ? 0 : 3) - (poi.nameEn ? 2 : 0) });
+  }
+  cand.sort((a, b) => a.score - b.score);
+  const out = [];
+  const seen = new Set();
+  for (const c of cand) {
+    const info = landmarkInfo(c.poi);
+    if (seen.has(info.label)) continue;
+    seen.add(info.label);
+    out.push({ ...info, d: c.d });
+    if (out.length >= n) break;
+  }
+  return out;
+}
+
+/**
  * 갈림길 근처에서 눈에 잘 띄는 표지 고르기.
  * 출구 번호·역 출입구가 가장 좋고(안내판에 크게 적힘), 다음이 이름 있는 가게.
  */
@@ -350,10 +377,11 @@ export function buildInstructions(area, route) {
         const turn = Math.abs(d) > 150 ? '되돌아가세요'
           : d > 0 ? (d > 120 ? '오른쪽 뒤로 꺾으세요' : '오른쪽으로 도세요')
           : (d < -120 ? '왼쪽 뒤로 꺾으세요' : '왼쪽으로 도세요');
-        const lm = nearbyLandmark(area, sg.from, sg.level);
+        const lms = nearbyLandmarks(area, sg.from, sg.level, 30, 5);
+        const lm = lms[0] && lms[0].d <= 20 ? lms[0] : null; // 안내 글에는 가까운 것만
         const via = sg.edge.name && sg.edge.name !== prevName ? sg.edge.name : '';
         out.push({
-          at, level: sg.level, kind: 'turn', dir: d, point: sg.from, lm, via,
+          at, level: sg.level, kind: 'turn', dir: d, point: sg.from, lm, lms, inBear: prevBear, outBear: b, via,
           text: `${lm ? `${landmarkText(lm)} 앞에서 ` : ''}${turn}${via ? ` (「${via}」 쪽)` : ''}`,
         });
         acc = 0;
