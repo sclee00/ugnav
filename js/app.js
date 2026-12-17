@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '17 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '18 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -774,8 +774,8 @@ async function runSearch(q, purpose, cat = categoryOf(q)) {
   S.searchPurpose = purpose;
   const title = cat ? `가까운 ${cat.label.replace(/^\S+\s/, '')}` : purpose === 'dest' ? `"${q}" 목적지 검색` : `"${q}" — 지금 이 근처인가요?`;
   const guide = cat ? null : guideFor(q);
-  const guideHtml = guide ? `<div class="guideBox"><b>🚆 ${esc(guide.title)}</b><br>${esc(guide.info)}</div>` : '';
-  const body = openSheet(guide ? `"${q}" 타는 곳` : title, `${guide ? '' : categoryChips()}${guideHtml}<ul class="list" id="resOsm"></ul><div id="resGoogle"><p class="muted"><span class="spinner"></span>Google에서 찾는 중…</p></div>`);
+  const guideHtml = guide ? `<div class="guideBox"><b>${guide.kind === 'place' ? '🚉' : '🚆'} ${esc(guide.title)}</b><br>${esc(guide.info)}</div>` : '';
+  const body = openSheet(guide ? (guide.kind === 'place' ? `"${q}" 찾기` : `"${q}" 타는 곳`) : title, `${guide ? '' : categoryChips()}${guideHtml}<ul class="list" id="resOsm"></ul><div id="resGoogle"><p class="muted"><span class="spinner"></span>Google에서 찾는 중…</p></div>`);
   let osm;
   if (!S.area) osm = [];
   else if (cat) osm = categorySearch(S.area, cat, near, 20);
@@ -792,7 +792,7 @@ async function runSearch(q, purpose, cat = categoryOf(q)) {
     });
     osm = [...seen.values()].sort((a, b) => a.rank - b.rank || a.dist - b.dist).slice(0, 20);
   } else osm = koSearch(S.area, q, near, searchPois, 20);
-  const howWord = { dict: '한국어 이름으로 찾음', sound: '비슷한 소리로 찾음' };
+  const howWord = { dict: '한국어 이름으로 찾음', sound: '비슷한 소리로 찾음', word: '낱말 일부로 찾음' };
   body.querySelector('#resOsm').innerHTML = osm.length
     ? osm.map(({ poi, dist, how }) => resultItem({
       name: poiLabel(poi), sub: `${poiSub(poi, dist)}${howWord[how] ? ` · ${howWord[how]}` : ''}`,

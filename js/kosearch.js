@@ -17,6 +17,15 @@ export const TRAIN_GUIDES = [
     google: '大阪駅 うめきた地下口',
   },
   {
+    id: 'umekita',
+    kind: 'place',
+    match: /우메키타|うめきた|ウメキタ|梅北|umekita|grand\s*green|그랑\s*그린|グラングリーン/i,
+    title: '오사카역 우메키타 지하 구역 (Umekita)',
+    info: '2023년에 생긴 오사카역 서쪽의 지하 구역이에요. 특급 하루카·구로시오가 서는 21~24번 승강장이 여기 있어요. 역 안에서는 「のりかえ 21-24」 「うめきた地下出口」 표지를 따라가고, 바깥(그랑그린 오사카 쪽)에서는 「うめきた地下口」 개찰구로 들어가요.',
+    terms: ['うめきた地下口', 'うめきた地下', 'うめきた', 'umekita', 'グラングリーン', 'grand green', '21번 승강장', '22번 승강장', '23번 승강장', '24번 승강장'],
+    google: '大阪駅 うめきた地下口',
+  },
+  {
     id: 'kuroshio',
     match: /구로시오|쿠로시오|くろしお|kuroshio/i,
     title: '특급 구로시오 (와카야마·시라하마행)',
@@ -154,7 +163,14 @@ export function categoryOf(q) {
  * 한국어도 되는 장소 검색. 기존 searchPois 결과에 사전·소리 비교 결과를 보탬.
  * @returns [{poi, score, dist, how}]
  */
-export function koSearch(area, query, near, baseSearch, limit = 30) {
+// 여러 단어 검색에서 빼는 흔한 낱말 (이것만으로는 어느 곳인지 알 수 없음)
+const STOP_WORDS = new Set(['station', 'stn', 'sta', 'underground', 'subway', 'metro', 'exit', 'gate', 'entrance', 'the', 'of', 'at', 'to', 'in', 'platform', 'line', 'eki', 'mall', 'shopping', 'street', 'area', 'building', 'bldg', 'jr',
+  '駅', '地下', '出口', '改札', '역', '지하', '출구', '개찰구', '쪽', '근처', '앞']);
+function tokens(query) {
+  return String(query || '').trim().split(/[\s,·/]+/).filter((t) => t && !STOP_WORDS.has(t.toLowerCase()) && (t.length >= 3 || /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]/.test(t) && t.length >= 2));
+}
+
+export function koSearch(area, query, near, baseSearch, limit = 30, _split = true) {
   const seen = new Map();
   const add = (r, how, bonus = 0) => {
     const cur = seen.get(r.poi.id);
@@ -184,6 +200,21 @@ export function koSearch(area, query, near, baseSearch, limit = 30) {
         const d = near ? Math.hypot((near.lat - p.lat) * 111320, (near.lng - p.lng) * 91000) : 0;
         add({ poi: p, score: best - Math.min(30, d / 50), dist: d }, 'sound');
       }
+    }
+  }
+  // 통째로는 없으면 낱말별로: "umekita underground station" → "umekita"
+  // 여러 낱말에 걸린 곳이 위로
+  if (!seen.size && _split && /\s/.test(String(query).trim())) {
+    const tk = tokens(query);
+    if (tk.length && tk.join(' ') !== String(query).trim()) {
+      const hit = new Map();
+      for (const t of tk) {
+        for (const r of koSearch(area, t, near, baseSearch, limit, false)) {
+          const cur = hit.get(r.poi.id);
+          if (cur) { cur.score = Math.max(cur.score, r.score) + 15; cur.n++; } else hit.set(r.poi.id, { ...r, how: r.how === 'name' ? 'word' : r.how, n: 1 });
+        }
+      }
+      return [...hit.values()].sort((a, b) => b.score - a.score).slice(0, limit);
     }
   }
   return [...seen.values()].sort((a, b) => b.score - a.score).slice(0, limit);
