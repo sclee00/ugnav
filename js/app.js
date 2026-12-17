@@ -32,7 +32,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '12 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '13 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -595,6 +595,7 @@ function setPosition(p, level, source) {
         const measured = walked / n;
         if (measured > 0.4 && measured < 1.0) {
           S.settings.strideM = Math.round((stride() * 0.5 + measured * 0.5) * 100) / 100;
+          S.settings.strideSource = 'auto';
           saveSettings(S.settings);
           toast(`보폭을 ${S.settings.strideM}m로 다시 맞췄어요`);
         }
@@ -1109,6 +1110,7 @@ function calibrateStrideTo(progress) {
   const measured = walked / (S.steps - S.lastFix.steps);
   if (measured > 0.4 && measured < 1.0) {
     S.settings.strideM = Math.round((stride() * 0.5 + measured * 0.5) * 100) / 100;
+    S.settings.strideSource = 'auto';
     saveSettings(S.settings);
     toast(`위치를 맞췄어요 · 보폭 ${S.settings.strideM}m로 보정`);
     return true;
@@ -1212,6 +1214,7 @@ function stepFree(st) {
 // ───────── 목적지 사진·360° ─────────
 $('btnDest').onclick = () => actions.destInfo();
 $('stFloor').onclick = () => actions.myFloor();
+$('stSteps').onclick = () => actions.strideSet();
 // 장소 사진 (Google 장소 사진). 이름과 좌표로 80m 안의 Google 장소를 찾아 그 사진을 보여 줌
 async function loadPlacePhotos(box, d) {
   const key = S.settings.googleKey;
@@ -1486,8 +1489,8 @@ $('btnMenu').onclick = () => {
       <li><div class="t">지도 이동</div><div class="chips">${PLACES.map((p, i) => `<button class="chip" data-act="jump" data-i="${i}">${esc(p[0])}</button>`).join('')}</div></li>
       <li><div class="t">지상에서 GPS로 시작 (선택)</div><div class="s">밖에 있을 때만 쓸모 있어요. 지하에서는 간판 사진이나 지도 찍기를 쓰세요.</div>
         <div class="btns"><button class="btn" data-act="gps">GPS로 한 번 위치 잡기</button></div></li>
-      <li><div class="t">지상에서 보폭 맞추기 (GPS)</div><div class="s">GPS가 잘 잡히는 밖에서 100m 이상 걸으면, 걸음 수와 GPS 거리로 내 보폭을 배워 둬요. 지하에서 걸음으로 위치를 셀 때 더 정확해져요. 지금 보폭 ${stride().toFixed(2)}m${(S.settings.strideSamples || []).length ? ` · GPS로 ${S.settings.strideSamples.length}번 학습` : ''}</div>
-        <div class="btns"><button class="btn" data-act="strideCal">보폭 맞추기</button></div></li>
+      <li><div class="t">보폭 · 지금 ${stride().toFixed(2)}m (${strideSourceText()})</div><div class="s">걸음 수로 위치를 셀 때 쓰는 한 걸음 길이예요. 숫자로 직접 정하거나, GPS가 잘 잡히는 밖에서 100m 이상 걸어 배우게 할 수 있어요.${(S.settings.strideSamples || []).length ? ` GPS로 ${S.settings.strideSamples.length}번 학습했어요.` : ''}</div>
+        <div class="btns"><button class="btn primary" data-act="strideSet">직접 정하기</button><button class="btn" data-act="strideCal">GPS로 맞추기 (지상)</button></div></li>
       <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
     </ul>
     <p class="muted">지도 데이터 © OpenStreetMap 기여자 · 사진/360° © Google 및 촬영자 · 앱 버전 ${APP_VERSION}</p>`);
@@ -1508,15 +1511,93 @@ actions.gps = () => {
     { enableHighAccuracy: true, timeout: 15000 },
   );
 };
+// ───────── 보폭 직접 정하기 ─────────
+function strideSourceText() {
+  const s = S.settings;
+  if (!(s.strideM > 0.3)) return `키 ${s.heightCm || 170}cm로 계산`;
+  return { manual: '직접 정함', gps: 'GPS로 학습', auto: '걸으면서 보정됨' }[s.strideSource] || '저장된 값';
+}
+actions.strideSet = () => {
+  const s = S.settings;
+  const v = stride().toFixed(2);
+  openSheet('보폭 직접 정하기', `<form class="form" id="strideForm">
+    <p class="muted" style="margin-top:0">지금 보폭 <b>${v}m</b> · ${esc(strideSourceText())}</p>
+    <label>한 걸음 길이 (m)</label>
+    <div class="stepper">
+      <button type="button" class="btn" data-act="strideNudge" data-d="-0.05">−5cm</button>
+      <button type="button" class="btn" data-act="strideNudge" data-d="-0.01">−1cm</button>
+      <input type="number" name="strideM" id="strideInput" value="${v}" step="0.01" min="0.3" max="1.2" inputmode="decimal">
+      <button type="button" class="btn" data-act="strideNudge" data-d="0.01">+1cm</button>
+      <button type="button" class="btn" data-act="strideNudge" data-d="0.05">+5cm</button>
+    </div>
+    <div class="help">보통 어른은 0.6~0.8m. 걸음 추적 때 점이 실제보다 앞서 가면 줄이고, 뒤처지면 늘려 주세요.</div>
+    <label>또는 거리와 걸음 수로 계산</label>
+    <div class="stepper">
+      <input type="number" id="strideDist" placeholder="거리 m" min="1" inputmode="decimal">
+      <span class="muted">m를</span>
+      <input type="number" id="strideSteps" placeholder="걸음" min="1" inputmode="numeric">
+      <span class="muted">걸음</span>
+      <button type="button" class="btn" data-act="strideCompute">계산</button>
+    </div>
+    <div class="help">예: 승강장 표시, 보도블록 줄 수처럼 길이를 아는 곳을 세며 걸어 보세요. 20m 이상이면 더 정확해요.${S.steps ? ` 걸음 추적이 센 걸음: 지금까지 ${S.steps}걸음.` : ''}</div>
+    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 걸으면서 자동 보정 (간판·갈림길 확인 때 조금씩 고쳐요. 끄면 이 값을 그대로 써요)</label>
+    <div class="btns" style="display:flex;gap:6px;margin-top:14px;flex-wrap:wrap">
+      <button class="btn primary" type="submit">저장</button>
+      <button class="btn" type="button" data-act="strideCal">GPS로 맞추기 (지상)</button>
+      ${s.strideM > 0.3 ? '<button class="btn" type="button" data-act="strideReset">키로 계산하기로 되돌리기</button>' : ''}
+    </div>
+    <p class="help">나중에 GPS로 맞추면 그 값으로 바뀌고, GPS로 맞춘 뒤에도 여기서 다시 직접 정할 수 있어요.</p>
+  </form>`);
+};
+actions.strideNudge = (d) => {
+  const el = document.getElementById('strideInput');
+  if (!el) return;
+  const v = Math.min(1.2, Math.max(0.3, (Number(el.value) || stride()) + Number(d.d)));
+  el.value = v.toFixed(2);
+};
+actions.strideCompute = () => {
+  const dist = Number(document.getElementById('strideDist')?.value);
+  const n = Number(document.getElementById('strideSteps')?.value);
+  if (!(dist > 0 && n > 0)) { toast('거리(m)와 걸음 수를 모두 넣어 주세요'); return; }
+  const v = dist / n;
+  if (v < 0.3 || v > 1.2) { toast(`${v.toFixed(2)}m는 보폭으로 너무 ${v < 0.3 ? '짧아요' : '길어요'}. 숫자를 확인해 주세요`); return; }
+  document.getElementById('strideInput').value = v.toFixed(2);
+  toast(`보폭 ${v.toFixed(2)}m로 계산했어요. 저장을 눌러 주세요`);
+};
+actions.strideReset = () => {
+  S.settings.strideM = 0;
+  S.settings.strideSource = '';
+  saveSettings(S.settings);
+  updatePanel();
+  toast(`키로 계산한 보폭 ${stride().toFixed(2)}m를 써요`);
+  actions.strideSet();
+};
+document.addEventListener('submit', (e) => {
+  if (e.target.id !== 'strideForm') return;
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const v = Number(f.get('strideM'));
+  if (!(v >= 0.3 && v <= 1.2)) { toast('보폭은 0.30~1.20m 사이로 넣어 주세요'); return; }
+  S.settings.strideM = Math.round(v * 100) / 100;
+  S.settings.strideSource = 'manual';
+  S.settings.autoCalibrateStride = f.get('autoCalibrateStride') === 'on';
+  saveSettings(S.settings);
+  S.lastFix = S.pos ? { progress: S.progress, steps: S.steps } : S.lastFix; // 새 보폭부터 다시 셈
+  closeSheet();
+  updatePanel();
+  toast(`보폭을 ${S.settings.strideM.toFixed(2)}m로 정했어요${S.settings.autoCalibrateStride ? '' : ' (자동 보정 꺼짐)'}`);
+});
+
 // ───────── 지상에서 GPS로 보폭 학습 ─────────
 actions.strideCal = () => {
   const n = (S.settings.strideSamples || []).length;
   openSheet('지상에서 보폭 맞추기', `
     <p>GPS가 잘 잡히는 <b>밖</b>에서, 지하에서 쓸 때처럼 휴대폰을 손에 들고 평소 걸음으로 <b>100m 이상</b> 걸어 주세요. 건물 사이보다 탁 트인 보도가 좋아요. 걷는 동안 이 창을 열어 두세요 (닫으면 멈춰요).</p>
-    <p class="muted">지금 보폭 ${stride().toFixed(2)}m${n ? ` (GPS로 ${n}번 학습한 평균)` : S.settings.strideM > 0.3 ? ' (직접 입력 또는 간판 보정)' : ' (키로 계산)'}</p>
+    <p class="muted">지금 보폭 ${stride().toFixed(2)}m (${strideSourceText()})${n ? ` · GPS로 ${n}번 학습` : ''}</p>
     <div id="calBox"></div>
     <div class="btns">
       <button class="btn primary" data-act="strideCalStart">시작</button>
+      <button class="btn" data-act="strideSet">숫자로 직접 정하기</button>
       ${n ? '<button class="btn danger" data-act="strideCalClear">학습 기록 지우기</button>' : ''}
     </div>`);
 };
@@ -1588,6 +1669,7 @@ actions.strideCalSave = () => {
   const samples = (S.settings.strideSamples || []).concat({ stride: Math.round(c.stride * 1000) / 1000, dist: Math.round(c.dist), steps: c.steps, at: Date.now() }).slice(-10);
   S.settings.strideSamples = samples;
   S.settings.strideM = averageStride(samples);
+  S.settings.strideSource = 'gps';
   saveSettings(S.settings);
   updatePanel();
   openSheet('지상에서 보폭 맞추기', `<p>보폭을 <b>${S.settings.strideM.toFixed(2)}m</b>로 저장했어요.</p>
@@ -1598,6 +1680,7 @@ actions.strideCalClear = () => {
   if (!confirm('GPS 보폭 학습 기록을 지우고 키로 계산한 보폭으로 돌아갈까요?')) return;
   S.settings.strideSamples = [];
   S.settings.strideM = 0;
+  S.settings.strideSource = '';
   saveSettings(S.settings);
   updatePanel();
   actions.strideCal();
@@ -1623,9 +1706,9 @@ actions.settings = () => {
     <label>키 (cm) — 보폭 계산용</label>
     <input type="number" name="heightCm" value="${esc(s.heightCm)}" min="120" max="220">
     <label>보폭 (m) — 0이면 키로 계산</label>
-    <input type="number" name="strideM" value="${esc(s.strideM)}" step="0.01" min="0" max="1.2">
-    <div class="help">지금 쓰는 보폭: ${stride().toFixed(2)}m. 간판으로 위치를 두 번 잡으면 그 사이 걸음으로 자동 보정돼요.</div>
-    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 보폭 자동 보정</label>
+    <input type="number" name="strideM" value="${esc(s.strideM)}" step="0.01" min="0" max="1.2" inputmode="decimal">
+    <div class="help">지금 쓰는 보폭: ${stride().toFixed(2)}m (${strideSourceText()}). <a href="#" data-act="strideSet">거리와 걸음 수로 계산하기</a></div>
+    <label class="check"><input type="checkbox" name="autoCalibrateStride" ${s.autoCalibrateStride ? 'checked' : ''}> 걸으면서 보폭 자동 보정 (끄면 정한 값을 그대로 써요)</label>
     <label>걸음 감지 민감도 (작을수록 예민)</label>
     <input type="number" name="sensitivity" value="${esc(s.sensitivity)}" step="0.1" min="0.5" max="2.5">
     <label class="check"><input type="checkbox" name="preferUnderground" ${s.preferUnderground !== false ? 'checked' : ''}> 지하 통로 우선 (바깥 길은 되도록 피함)</label>
@@ -1647,7 +1730,9 @@ document.addEventListener('submit', (e) => {
   s.geminiKey = String(f.get('geminiKey') || '').trim();
   s.geminiModel = String(f.get('geminiModel') || 'gemini-2.5-flash').trim();
   s.heightCm = Number(f.get('heightCm')) || 170;
-  s.strideM = Number(f.get('strideM')) || 0;
+  const newStride = Number(f.get('strideM')) || 0;
+  if (Math.abs(newStride - (s.strideM || 0)) > 0.001) s.strideSource = newStride > 0.3 ? 'manual' : '';
+  s.strideM = newStride;
   s.sensitivity = Math.min(2.5, Math.max(0.5, Number(f.get('sensitivity')) || 1));
   s.avoidStairs = f.get('avoidStairs') === 'on';
   s.preferUnderground = f.get('preferUnderground') === 'on';

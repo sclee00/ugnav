@@ -7,6 +7,7 @@ export const DEFAULT_SETTINGS = {
   geminiModel: 'gemini-2.5-flash',
   heightCm: 170,
   strideM: 0, // 0이면 키로 계산
+  strideSource: '', // manual(직접) | gps | auto(걸으며 보정) | ''(키로 계산)
   sensitivity: 1.0,
   avoidStairs: false,
   preferUnderground: true, // 지하·실내 통로 우선 (지상은 GPS가 되므로)

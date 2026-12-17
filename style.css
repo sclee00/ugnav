@@ -153,3 +153,9 @@ body.nav #instrIcon { font-size: 40px; width: 46px; }
 body.nav #instrText { font-size: 22px; }
 body.nav #instrSub { font-size: 14px; }
 body.nav #banner { top: calc(66px + var(--safe-t)); }
+
+/* 보폭 직접 정하기 */
+.stepper { display: flex; gap: 6px; align-items: center; }
+.stepper .btn { padding: 0 9px; flex-shrink: 0; }
+.form .stepper input[type=number] { flex: 1; min-width: 0; text-align: center; font-size: 18px; font-weight: 600; }
+#stSteps { color: var(--blue); cursor: pointer; }
