@@ -2,7 +2,7 @@
 import { distance, bearing, offset, angleDiff, fmtDist, compassWord, projectToSegment } from './geo.js';
 import { levelName, parseFloorText } from './levels.js';
 import { fetchAreaTiled, splitBBox, buildArea, serializeArea, deserializeArea, searchPois, poiLabel, norm } from './osm.js';
-import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge, zoneShare, routeConfidence, landmarkText } from './route.js';
+import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge, zoneShare, routeConfidence, landmarkText, routeLandmarks } from './route.js';
 import { undergroundReport, describeUnderground } from './underground.js';
 import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
 import { StrideCalibrator, averageStride } from './stridecal.js';
@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '22 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '23 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -335,6 +335,7 @@ function drawFloor() {
   }
 }
 map.on('zoomend moveend', () => { if (S.area) drawFloor(); });
+map.on('zoomend', () => { if (S.route) drawRoute(); }); // 이름표 겹침은 확대 정도에 따라 다시 계산
 
 function poiPopup(p) {
   const lv = p.levelGuessed ? '층 정보 없음' : p.levels.map(levelName).join('·');
@@ -427,31 +428,8 @@ function drawRoute() {
     if (near) near.labels.push(label);
     else marks.push({ p: st.point, labels: [label] });
   }
-  // 앞으로 지날 갈림길마다 물어볼 간판을 경로 위에 미리 표시 (번호 = 갈림길 번호-간판 번호, 카드와 같음)
-  // 지금 묻는 갈림길의 간판은 진하게, 나머지는 옅게
-  const drawnLm = new Set();
-  for (const [k, cp] of cpTurns(S.route).entries()) {
-    if (S.cpDone?.has(cp.at) || cp.at < S.progress - 1) continue;
-    if (cp.level != null && cp.level !== lv) continue;
-    const cur = S.cp && S.cp.at === cp.at;
-    if (cp.point) {
-      L.marker([cp.point.lat, cp.point.lng], {
-        interactive: false, zIndexOffset: cur ? 560 : 300,
-        icon: L.divIcon({ className: '', html: `<div class="turn-no${cur ? ' cur' : ''}">${k + 1}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] }),
-      }).addTo(routeLayer);
-    }
-    cpLandmarks(cp).forEach((lm, i) => {
-      if (lm?.lat == null) return;
-      const key = `${lm.lat.toFixed(6)},${lm.lng.toFixed(6)}`;
-      if (drawnLm.has(key) && !cur) return;
-      drawnLm.add(key);
-      L.circleMarker([lm.lat, lm.lng], { radius: cur ? 5 : 4, color: '#e37400', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
-      L.marker([lm.lat, lm.lng], {
-        interactive: false, zIndexOffset: (cur ? 500 : 200) - i,
-        icon: L.divIcon({ className: '', html: `<div class="cp-mark${cur ? '' : ' pre'}"><b>${k + 1}-${i + 1}</b> ${esc(lm.label)}</div>`, iconSize: null, iconAnchor: [-6, 14] }),
-      }).addTo(routeLayer);
-    });
-  }
+  // 꺾는 곳(크게)과 경로를 따라 아는 간판 전부. 이름표는 화면에서 겹치지 않게 중요한 것부터 놓고, 못 놓은 건 점만.
+  drawRouteSigns(lv);
   drawRefPair(lv);
   for (const m of marks) {
     L.circleMarker([m.p.lat, m.p.lng], { radius: 5, color: '#1a73e8', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
@@ -1267,6 +1245,75 @@ function routeBearAt(s, ahead = 12) {
 }
 
 // ───────── 갈림길 카드: 보이는 간판 고르기 ─────────
+// 이름표 겹침 피하기: 화면(px) 상자로 대강 잼
+function labelBox(ll, text, dx, dy, h = 22) {
+  const p = map.latLngToLayerPoint(ll);
+  let w = 14;
+  for (const ch of text) w += /[\x00-\x7f]/.test(ch) ? 7.5 : 13.5;
+  return { x0: p.x + dx, y0: p.y + dy, x1: p.x + dx + w, y1: p.y + dy + h };
+}
+function boxHit(b, list) {
+  return list.some((o) => b.x0 < o.x1 + 2 && b.x1 > o.x0 - 2 && b.y0 < o.y1 + 2 && b.y1 > o.y0 - 2);
+}
+function drawRouteSigns(lv) {
+  const r = S.route;
+  if (!r) return;
+  const placed = [];
+  const turnNo = new Map(cpTurns(r).map((x, k) => [x.at, k + 1]));
+  // 1) 꺾는 곳: 크게 (번호 + 방향 화살표)
+  for (const st of r.steps) {
+    if (st.kind !== 'turn' || !st.point || (st.level != null && st.level !== lv)) continue;
+    if (st.at < S.progress - 1 && !(S.cp && S.cp.at === st.at)) continue;
+    const no = turnNo.get(st.at);
+    const cur = S.cp && S.cp.at === st.at;
+    const html = `<div class="turn-big${cur ? ' cur' : ''}">${no ? `<b>${no}</b>` : ''}<span>${st.dir > 0 ? '↱' : '↰'}</span></div>`;
+    L.marker([st.point.lat, st.point.lng], {
+      interactive: false, zIndexOffset: cur ? 700 : 450,
+      icon: L.divIcon({ className: '', html, iconSize: [52, 34], iconAnchor: [26, 17] }),
+    }).addTo(routeLayer);
+    const p = map.latLngToLayerPoint([st.point.lat, st.point.lng]);
+    placed.push({ x0: p.x - 22, y0: p.y - 17, x1: p.x + 22, y1: p.y + 17 });
+  }
+  // 2) 이름표 후보: 지금 묻는 갈림길 간판 → 다른 갈림길 간판 → 경로 옆 간판(앞쪽부터)
+  const cands = [];
+  const seen = new Set();
+  const keyOf = (lm) => `${lm.lat.toFixed(6)},${lm.lng.toFixed(6)}`;
+  for (const cp of cpTurns(r)) {
+    if (S.cpDone?.has(cp.at) || cp.at < S.progress - 1 || (cp.level != null && cp.level !== lv)) continue;
+    const cur = S.cp && S.cp.at === cp.at;
+    cpLandmarks(cp).forEach((lm, i) => {
+      if (lm?.lat == null || (seen.has(keyOf(lm)) && !cur)) return;
+      seen.add(keyOf(lm));
+      cands.push({ lm, tag: `${turnNo.get(cp.at)}-${i + 1}`, cls: cur ? 'cp-mark' : 'cp-mark pre', must: cur, z: cur ? 650 - i : 400 - i });
+    });
+  }
+  r._lms ??= S.area ? routeLandmarks(S.area, r) : [];
+  const ahead = r._lms.filter((lm) => lm.level === lv && lm.at >= S.progress - 5 && !seen.has(keyOf(lm)));
+  for (const lm of ahead) cands.push({ lm, tag: '', cls: `rt-lm${lm.exit ? ' exit' : ''}`, must: false, z: 150 });
+  let shown = 0, dots = 0;
+  for (const c of cands) {
+    const text = `${c.tag ? c.tag + ' ' : ''}${c.lm.label}`;
+    // 오른쪽 → 왼쪽 → 위 → 아래 순으로 빈자리를 찾음
+    const w0 = labelBox([c.lm.lat, c.lm.lng], text, 0, 0);
+    const w = w0.x1 - w0.x0;
+    let b = null, off = null;
+    for (const [dx, dy] of [[8, -11], [-w - 8, -11], [-w / 2, -48], [-w / 2, 26]]) {
+      const bb = labelBox([c.lm.lat, c.lm.lng], text, dx, dy);
+      if (!boxHit(bb, placed)) { b = bb; off = [dx, dy]; break; }
+    }
+    if (!b && c.must) { off = [8, -11]; b = labelBox([c.lm.lat, c.lm.lng], text, 8, -11); }
+    const fits = !!b;
+    L.circleMarker([c.lm.lat, c.lm.lng], { radius: c.cls.startsWith('cp') ? 5 : 3.5, color: c.cls.startsWith('cp') ? '#e37400' : c.lm.exit ? '#188038' : '#5f6368', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
+    if (!fits) { dots++; continue; }
+    placed.push(b);
+    shown++;
+    L.marker([c.lm.lat, c.lm.lng], {
+      interactive: false, zIndexOffset: c.z,
+      icon: L.divIcon({ className: '', html: `<div class="${c.cls}">${c.tag ? `<b>${c.tag}</b> ` : ''}${esc(c.lm.label)}</div>`, iconSize: null, iconAnchor: [-Math.round(off[0]), -Math.round(off[1])] }),
+    }).addTo(routeLayer);
+  }
+  r._signStat = { shown, dots, total: cands.length };
+}
 // 확인 카드를 띄우는 갈림길들 (번호는 이 순서)
 function cpTurns(r) {
   return r ? r.steps.filter((x) => x.kind === 'turn' && x.at > 12 && x.at < r.total - 8) : [];

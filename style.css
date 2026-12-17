@@ -174,8 +174,12 @@ body.nav #banner { top: calc(66px + var(--safe-t)); }
 .lmTxt b { font-size: 15px; }
 .lmTxt small { font-size: 12px; color: #5f6368; }
 .cp-mark.pre { background: rgba(255,248,225,.92); border-width: 1px; font-size: 12px; font-weight: 600; padding: 1px 5px; box-shadow: 0 1px 2px rgba(0,0,0,.25); }
-.turn-no { width: 22px; height: 22px; border-radius: 11px; background: #fff; border: 2px solid #e37400; color: #e37400; font-weight: 800; font-size: 13px; line-height: 18px; text-align: center; box-sizing: border-box; }
-.turn-no.cur { background: #e37400; color: #fff; }
+.turn-big { display: inline-flex; align-items: center; justify-content: center; gap: 2px; min-width: 40px; height: 34px; padding: 0 7px; border-radius: 17px; background: #fff; border: 3px solid #e37400; color: #e37400; font-weight: 800; box-sizing: border-box; box-shadow: 0 1px 5px rgba(0,0,0,.4); white-space: nowrap; }
+.turn-big b { font-size: 17px; }
+.turn-big span { font-size: 20px; line-height: 1; }
+.turn-big.cur { background: #e37400; color: #fff; transform: scale(1.2); }
+.rt-lm { background: rgba(255,255,255,.93); border: 1px solid #9aa0a6; color: #202124; border-radius: 9px; font-size: 12px; font-weight: 600; padding: 1px 6px; white-space: nowrap; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+.rt-lm.exit { border-color: #188038; color: #0d652d; }
 .cp-mark b { display: inline-block; min-width: 16px; text-align: center; background: #e37400; color: #fff; border-radius: 8px; padding: 0 3px; }
 /* 두 지점 기준 방향 */
 .ref-mark { background: #f3e5f5; border: 2px solid #8e24aa; color: #4a148c; border-radius: 8px; padding: 1px 6px; font-size: 12px; font-weight: 700; white-space: nowrap; }

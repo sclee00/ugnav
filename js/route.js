@@ -312,6 +312,35 @@ export function nearbyLandmarks(area, p, level, maxDist = 30, n = 5) {
 }
 
 /**
+ * 경로를 따라 보이는 간판 전부 (경로에서 maxDist m 안, 같은 층).
+ * 같은 이름은 40m 넘게 떨어진 경우만 따로 둠. 진행거리(at) 순.
+ */
+export function routeLandmarks(area, route, maxDist = 18) {
+  const out = [];
+  for (const poi of area.pois) {
+    if (!poi.name && !poi.ref && !poi.nameEn) continue;
+    let best = null;
+    for (const sg of route.segments) {
+      if (sg.edge.connector) continue;
+      if (!poi.levelGuessed && !poi.levels.includes(sg.level)) continue;
+      const pr = projectToSegment(poi, sg.from, sg.to);
+      if (pr.dist <= maxDist && (!best || pr.dist < best.d)) best = { d: pr.dist, at: route.cum[sg.i] + pr.t * sg.len, level: sg.level };
+    }
+    if (!best) continue;
+    const exit = (poi.type || '').includes('출입구') || poi.type === '역';
+    out.push({ ...landmarkInfo(poi), ...best, exit });
+  }
+  out.sort((a, b) => a.at - b.at);
+  const kept = [];
+  for (const lm of out) {
+    const same = kept.find((k) => k.label === lm.label && distance(k, lm) < 40);
+    if (same) { if (lm.d < same.d) Object.assign(same, lm); continue; }
+    kept.push(lm);
+  }
+  return kept;
+}
+
+/**
  * 갈림길 근처에서 눈에 잘 띄는 표지 고르기.
  * 출구 번호·역 출입구가 가장 좋고(안내판에 크게 적힘), 다음이 이름 있는 가게.
  */
