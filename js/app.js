@@ -2,7 +2,7 @@
 import { distance, bearing, offset, angleDiff, fmtDist, compassWord, projectToSegment } from './geo.js';
 import { levelName, parseFloorText } from './levels.js';
 import { fetchAreaTiled, splitBBox, buildArea, serializeArea, deserializeArea, searchPois, poiLabel, norm } from './osm.js';
-import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge, zoneShare } from './route.js';
+import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearestEdge, zoneShare, routeConfidence, landmarkText } from './route.js';
 import { undergroundReport, describeUnderground } from './underground.js';
 import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
 import { StrideCalibrator, averageStride } from './stridecal.js';
@@ -11,6 +11,7 @@ import * as G from './google.js';
 import { loadSettings, saveSettings, areaStore, lastArea } from './store.js';
 import { routeHistory } from './history.js';
 import { coverage, supersededBy, inBBox, approxBytes, fmtBytes } from './areas.js';
+import { koSearch, categorySearch, categoryOf, CATEGORIES, typeKo } from './kosearch.js';
 
 /* global L */
 const $ = (id) => document.getElementById(id);
@@ -31,7 +32,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '11 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '12 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -313,10 +314,11 @@ function drawFloor() {
       fillColor: k === 'exit' ? '#188038' : k === 'shop' ? '#c5221f' : '#1967d2', fillOpacity: 0.9,
     }).addTo(poiLayer);
     // 이름표: 서로 겹치지 않을 때만
-    if (zoom >= 19 || (k === 'exit' && zoom >= 17)) {
+    const navHide = document.body.classList.contains('nav') && k !== 'exit' && p.id !== S.cp?.lm?.id;
+    if (!navHide && (zoom >= 19 || (k === 'exit' && zoom >= 17))) {
       const text = poiLabel(p);
-      const wpx = Math.min(140, 8 + text.length * 7);
-      const box = { x1: pt.x + 6, y1: pt.y - 8, x2: pt.x + 6 + wpx, y2: pt.y + 8 };
+      const wpx = Math.min(180, 10 + text.length * 11); // 13px 굵은 글자 기준 (한자·한글은 더 넓음)
+      const box = { x1: pt.x + 6, y1: pt.y - 10, x2: pt.x + 6 + wpx, y2: pt.y + 10 };
       if (!labels.some((b) => box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1)) {
         labels.push(box);
         m.bindTooltip(esc(text), { permanent: true, direction: 'right', className: 'poi-label', offset: [4, 0] });
@@ -332,7 +334,7 @@ function poiPopup(p) {
   const el = document.createElement('div');
   // Leaflet 팝업은 클릭이 문서까지 올라가지 않으므로 직접 연결
   el.addEventListener('click', dispatchAct);
-  el.innerHTML = `<b>${esc(poiLabel(p))}</b><div class="muted">${esc(p.type)} · ${esc(lv)}${p.nameEn && p.nameEn !== p.name ? `<br>${esc(p.nameEn)}` : ''}</div>
+  el.innerHTML = `<b>${esc(poiLabel(p))}</b><div class="muted">${esc(typeKo(p.type))} · ${esc(lv)}${p.nameEn && p.nameEn !== p.name ? `<br>${esc(p.nameEn)}` : ''}</div>
       <div class="btns"><button class="btn primary" data-act="destPoi" data-id="${esc(p.id)}">여기로 길찾기</button>
       <button class="btn" data-act="herePoi" data-id="${esc(p.id)}">지금 여기 있어요</button>
       <button class="btn" data-act="poiPhotos" data-id="${esc(p.id)}">📷 사진 보기</button></div>`;
@@ -353,7 +355,7 @@ actions.poiPhotos = (d) => {
   const dd = poiToDest(p);
   const lv = p.levelGuessed ? '층 정보 없음' : p.levels.map(levelName).join('·');
   const body = openSheet(poiLabel(p), `
-    <p class="muted">${esc(p.type)} · ${esc(lv)}</p>
+    <p class="muted">${esc(typeKo(p.type))} · ${esc(lv)}</p>
     <div class="btns" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
       <button class="btn primary" data-act="poiGo" data-id="${esc(p.id)}">여기로 길찾기</button>
       <a class="btn" href="${esc(G.googleMapsLink(dd))}" target="_blank" rel="noopener">구글 지도에서 열기</a>
@@ -386,6 +388,18 @@ function drawRoute() {
     L.polyline(here, { color: '#fff', weight: 9, opacity: 0.9, interactive: false, pane: 'routePane' }).addTo(routeLayer);
     L.polyline(here, { color: '#1a73e8', weight: 6, opacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
   }
+  // 데이터가 불확실한 구간은 주황 점선으로 덧그림
+  const conf = S.route.conf;
+  if (conf?.spans.length) {
+    const unc = [];
+    for (const [a, b] of conf.spans) {
+      const pts = [];
+      for (let x = a; x < b; x += 3) { const q = pointAt(S.route, x); if (q.level === lv) pts.push([q.lat, q.lng]); }
+      const q = pointAt(S.route, b); if (q.level === lv) pts.push([q.lat, q.lng]);
+      if (pts.length > 1) unc.push(pts);
+    }
+    if (unc.length) L.polyline(unc, { color: '#e37400', weight: 6, opacity: 1, dashArray: '3 7', lineCap: 'butt', interactive: false, pane: 'routePane' }).addTo(routeLayer);
+  }
   // 이미 지나온 부분은 회색
   if (S.progress > 1) {
     const done = [];
@@ -405,6 +419,14 @@ function drawRoute() {
     const near = marks.find((m) => distance(m.p, st.point) < 30);
     if (near) near.labels.push(label);
     else marks.push({ p: st.point, labels: [label] });
+  }
+  // 확인할 간판(갈림길 카드)의 자리를 지도에 크게 표시
+  const lm = S.cp?.lm;
+  if (lm?.lat != null && (S.cp.level == null || S.cp.level === lv)) {
+    L.marker([lm.lat, lm.lng], {
+      interactive: false, zIndexOffset: 500,
+      icon: L.divIcon({ className: '', html: `<div class="cp-mark">👀 ${esc(lm.label)}</div>`, iconSize: null, iconAnchor: [-6, 14] }),
+    }).addTo(routeLayer);
   }
   for (const m of marks) {
     L.circleMarker([m.p.lat, m.p.lng], { radius: 5, color: '#1a73e8', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
@@ -439,8 +461,17 @@ function redrawAll() {
 }
 
 // ───────── 아래 패널 ─────────
+function navMode() { return !!(S.route && S.tracking && S.pos); }
 function updatePanel() {
   const h = S.heading;
+  // 안내 중(경로 + 걸음 추적 + 위치)에는 화면을 단순하게: 큰 안내 한 장과 꼭 필요한 버튼만
+  const nav = navMode();
+  if (document.body.classList.contains('nav') !== nav) {
+    document.body.classList.toggle('nav', nav);
+    if (S.area) setTimeout(drawFloor, 0); // 이름표 줄이기·늘리기
+  }
+  $('btnPhoto').querySelector('span').innerHTML = nav ? '간판으로<br>다시 맞추기' : '간판으로<br>위치 잡기';
+  renderLegend();
   $('stPos').textContent = S.pos ? `📍 ${S.posSource || '위치 잡힘'}` : '위치 미정 — 간판을 찍거나 지도에서 찍어 주세요';
   const other = S.pos && S.posLevel !== S.level;
   $('stFloor').textContent = S.pos ? `층 ${levelName(S.posLevel)}${other ? ` (보는 층 ${levelName(S.level)} · 눌러서 돌아가기)` : ''}` : `보는 층 ${levelName(S.level)}`;
@@ -459,13 +490,22 @@ function updatePanel() {
 
   const box = $('instruction');
   if (S.route) {
-    const nx = S.holdAt || nextInstruction(S.route, S.progress);
+    const nx = S.holdAt || S.cp || nextInstruction(S.route, S.progress);
     const remainAll = Math.max(0, S.route.total - S.progress);
     box.hidden = false;
-    $('instrIcon').textContent = nx.kind === 'level' ? (nx.toLevel > nx.level ? '⬆️' : '⬇️') : nx.kind === 'arrive' ? '🏁' : nx.kind === 'turn' ? (nx.dir > 0 ? '↱' : '↰') : '↑';
-    $('instrText').textContent = S.holdAt ? nx.text : `${fmtDist(nx.remaining)} 뒤 ${nx.text}`;
-    $('instrSub').textContent = `남은 거리 ${fmtDist(remainAll)} · ${summarize(S.route)}`;
+    $('instrIcon').textContent = S.cp ? '👀' : nx.kind === 'level' ? (nx.toLevel > nx.level ? '⬆️' : '⬇️') : nx.kind === 'arrive' ? '🏁' : nx.kind === 'turn' ? (nx.dir > 0 ? '↱' : '↰') : '↑';
+    if (S.cp) {
+      $('instrText').textContent = S.cp.lm ? `${landmarkText(S.cp.lm)}이(가) 보이면 눌러 주세요` : '갈림길에 닿으면 눌러 주세요';
+      $('instrSub').textContent = `거기서 ${S.cp.text.replace(/^.*앞에서 /, '')} · 눌러서 확인`;
+    } else {
+      const rem = nx.remaining ?? 0;
+      const steps = Math.max(1, Math.round(rem / stride()));
+      $('instrText').textContent = S.holdAt ? nx.text : rem < 4 ? `지금 ${nx.text}` : `약 ${steps}걸음 뒤 ${nx.text}`;
+      const conf = S.route.conf;
+      $('instrSub').textContent = `${S.holdAt ? '' : `${fmtDist(rem)} · `}남은 ${fmtDist(remainAll)} · ${summarize(S.route)}${conf && conf.share > 0.05 ? ` · 추정 구간 ${Math.round(conf.share * 100)}%` : ''}`;
+    }
     box.classList.remove('guide');
+    box.classList.toggle('cp', !!S.cp);
   } else {
     // 경로가 없을 때: 다음에 할 일을 띠에 보여 줌
     const g = nextStepGuide();
@@ -484,9 +524,36 @@ function updatePanel() {
   const ph = $('panel').offsetHeight;
   if (ph) {
     $('mapButtons').style.bottom = `${ph + 10}px`;
+    $('legend').style.bottom = `${ph + 10}px`;
     $('toast').style.bottom = `${ph + 14}px`;
   }
 }
+
+// ───────── 범례 ─────────
+function renderLegend() {
+  const el = $('legend');
+  if (!el) return;
+  const nav = document.body.classList.contains('nav');
+  if (!nav) S.legendOpenInNav = false;
+  const hide = nav ? !S.legendOpenInNav : !!S.settings.legendHidden;
+  el.classList.toggle('mini', !!hide);
+  const want = hide ? 'mini' : `full${S.route ? 'r' : ''}${undergroundView() ? 'u' : ''}`;
+  if (el.dataset.k === want) return;
+  el.dataset.k = want;
+  el.innerHTML = hide
+    ? '<button data-act="legendToggle">범례</button>'
+    : `<div class="lg"><i class="d" style="background:#188038"></i>출구·역</div>
+       <div class="lg"><i class="d" style="background:#c5221f"></i>가게</div>
+       <div class="lg"><i class="d" style="background:#1967d2"></i>화장실·안내 등</div>
+       <div class="lg"><i class="l" style="background:#f29900"></i>계단·엘리베이터</div>
+       ${S.route ? '<div class="lg"><i class="l" style="background:#1a73e8"></i>경로</div><div class="lg"><i class="l dash"></i>추정 구간</div><div class="lg"><i class="l" style="background:#8ab4f8"></i>다른 층 경로</div>' : ''}
+       <button data-act="legendToggle">접기</button>`;
+}
+actions.legendToggle = () => {
+  if (document.body.classList.contains('nav')) S.legendOpenInNav = !S.legendOpenInNav;
+  else { S.settings.legendHidden = !S.settings.legendHidden; saveSettings(S.settings); }
+  renderLegend();
+};
 
 function nextStepGuide() {
   if (!S.area && S.areaMetas?.length) return { icon: '🗺️', text: '받아 둔 지도를 불러와 주세요', sub: `받은 지도 ${S.areaMetas.length}개 · 눌러서 목록 열기 (다시 받을 필요 없어요)`, act: 'areas' };
@@ -515,6 +582,7 @@ function setPosition(p, level, source) {
   S.wrongWay = 0;
   hideBanner();
   S.holdAt = null;
+  S.cp = null;
   if (S.route) {
     const pr = projectOnRoute(S.route, S.pos);
     if (!pr || pr.dist > 25 || (pr.level !== S.posLevel && pr.dist > 8)) {
@@ -578,9 +646,13 @@ function computeRoute(silent = false) {
     redrawAll();
     return;
   }
+  r.conf = routeConfidence(r);
   S.route = r;
   S.progress = 0;
   S.holdAt = null;
+  S.cp = null;
+  S.cpDone = new Set();
+  hideBanner();
   S.lastFix = { progress: 0, steps: S.steps };
   if (!silent || S.recordRoute) saveRouteHistory(r);
   S.recordRoute = false;
@@ -590,8 +662,11 @@ function computeRoute(silent = false) {
     const z = zoneShare(r);
     if (S.settings.preferUnderground !== false && r.total > 150 && z.surface > 0.4) {
       toast(`지하 통로 데이터가 이 구간에서 끊겨 있어 바깥 길이 ${Math.round(z.surface * 100)}% 섞였어요. 메뉴 → 지하 통로 확인에서 데이터 상태를 볼 수 있어요`, 6000);
+    } else if (r.conf.share > 0.25) {
+      toast(`경로의 ${Math.round(r.conf.share * 100)}%는 지도 데이터가 불확실해요 (주황 점선). 안내를 누르면 구글 길찾기로도 비교할 수 있어요`, 6000);
     } else toast(`경로: ${summarize(r)}${S.dest.level == null ? ' · 목적지 층은 추정' : ''}`, 4000);
   } else toast('경로를 다시 계산했어요');
+  if (!S.tracking && !silent) autoStartTracking();
   redrawAll();
 }
 
@@ -609,16 +684,18 @@ function saveRouteHistory(r) {
   } catch (e) { console.warn('경로 기록 실패', e); }
 }
 const lvTxt = (l) => (l == null ? '' : `${levelName(l)} `);
-function showHistory() {
+function showHistory({ keepFocus = false } = {}) {
   const list = routeHistory.list();
-  openSheet('최근 경로', list.length ? `<ul class="list">${list.map((h) => `<li>
+  S.searchPurpose = 'dest';
+  openSheet(list.length ? '종류로 찾기 · 최근 경로' : '종류로 찾기', (S.area ? `<p class="muted" style="margin:0">가까운 곳 찾기</p>${categoryChips()}` : '') + (list.length ? `<h3 class="sub">최근 경로</h3><ul class="list">${list.map((h) => `<li>
       <div class="t">${esc(lvTxt(h.from.level))}${esc(h.from.name)} → ${esc(lvTxt(h.to.level))}${esc(h.to.name)}</div>
       <div class="s">${esc(h.summary || '')}${h.summary ? ' · ' : ''}${new Date(h.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</div>
       <div class="btns"><button class="btn primary" data-act="histLoad" data-id="${esc(h.id)}">경로 다시 보기</button><button class="btn" data-act="histDest" data-id="${esc(h.id)}">목적지만 쓰기</button><button class="btn danger" data-act="histDel" data-id="${esc(h.id)}">지우기</button></div>
     </li>`).join('')}</ul>
     <div class="btns"><button class="btn danger" data-act="histClear">기록 모두 지우기</button></div>
     <p class="muted">경로를 찾을 때마다 여기에 남아요 (최근 30개, 이 휴대폰에만 저장).</p>`
-    : '<p class="muted">아직 기록이 없어요. 목적지와 지금 위치를 정해 경로를 찾으면 여기에 남아요.</p>');
+    : '<p class="muted">최근 경로가 아직 없어요. 경로를 찾으면 여기에 남아요.</p>'));
+  if (keepFocus) $('searchInput').focus();
 }
 $('btnHistory').onclick = () => showHistory();
 actions.history = () => showHistory();
@@ -671,21 +748,39 @@ $('searchForm').onsubmit = (e) => {
   $('searchInput').blur();
   const q = $('searchInput').value.trim();
   if (q) runSearch(q, 'dest');
-  else if (routeHistory.list().length) showHistory(); // 빈 검색 → 최근 경로
+  else showHistory(); // 빈 검색 → 종류로 찾기 + 최근 경로
 };
+// 검색창을 누르면(비어 있을 때) 종류 버튼을 바로 보여 줌
+$('searchInput').addEventListener('focus', () => {
+  if (!$('searchInput').value.trim() && S.area && $('sheet').hidden) showHistory({ keepFocus: true });
+});
 
-async function runSearch(q, purpose) {
+function categoryChips() {
+  return `<div class="chips cats">${CATEGORIES.map((c) => `<button class="chip" data-act="catSearch" data-id="${c.id}">${c.label}</button>`).join('')}</div>`;
+}
+actions.catSearch = (d) => { const c = CATEGORIES.find((x) => x.id === d.id); if (c) { $('searchInput').blur(); runSearch(c.words[0], S.searchPurpose || 'dest', c); } };
+function poiSub(poi, dist) {
+  const en = poi.nameEn && poi.nameEn !== poiLabel(poi) ? `${poi.nameEn} · ` : '';
+  return `${en}${typeKo(poi.type)} · ${poi.levelGuessed ? '층?' : poi.levels.map(levelName).join('·')} · ${fmtDist(dist)}`;
+}
+
+async function runSearch(q, purpose, cat = categoryOf(q)) {
   const near = S.pos || (() => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; })();
-  const title = purpose === 'dest' ? `"${q}" 목적지 검색` : `"${q}" — 지금 이 근처인가요?`;
-  const body = openSheet(title, `<ul class="list" id="resOsm"></ul><div id="resGoogle"><p class="muted"><span class="spinner"></span>Google에서 찾는 중…</p></div>`);
-  const osm = S.area ? searchPois(S.area, q, near, 20) : [];
+  S.searchPurpose = purpose;
+  const title = cat ? `가까운 ${cat.label.replace(/^\S+\s/, '')}` : purpose === 'dest' ? `"${q}" 목적지 검색` : `"${q}" — 지금 이 근처인가요?`;
+  const body = openSheet(title, `${categoryChips()}<ul class="list" id="resOsm"></ul><div id="resGoogle"><p class="muted"><span class="spinner"></span>Google에서 찾는 중…</p></div>`);
+  const osm = !S.area ? [] : cat ? categorySearch(S.area, cat, near, 20) : koSearch(S.area, q, near, searchPois, 20);
+  const howWord = { dict: '한국어 이름으로 찾음', sound: '비슷한 소리로 찾음' };
   body.querySelector('#resOsm').innerHTML = osm.length
-    ? osm.map(({ poi, dist }) => resultItem({
-      name: poiLabel(poi), sub: `${poi.type} · ${poi.levelGuessed ? '층?' : poi.levels.map(levelName).join('·')} · ${fmtDist(dist)}`,
+    ? osm.map(({ poi, dist, how }) => resultItem({
+      name: poiLabel(poi), sub: `${poiSub(poi, dist)}${howWord[how] ? ` · ${howWord[how]}` : ''}`,
       badge: '층 지도', act: purpose, id: poi.id, src: 'osm',
     })).join('')
-    : `<li class="muted">${S.area ? '받아 둔 지도 데이터에는 없어요.' : '받아 둔 지도 데이터가 없어요 (메뉴 → 이 지역 지도 받기).'}</li>`;
+    : `<li class="muted">${!S.area ? '받아 둔 지도 데이터가 없어요 (메뉴 → 이 지역 지도 받기).'
+      : cat ? `받아 둔 지도에 ${esc(cat.label.replace(/^\S+\s/, ''))} 정보가 없어요. 화장실·코인로커는 12월 17일 이후 받은 지도부터 나와요 (☰ → 지금 화면 받기 → 그래도 새로 받기).`
+      : '받아 둔 지도 데이터에서는 못 찾았어요. 일본어나 영어 이름으로도 쳐 보세요.'}</li>`;
   const gbox = body.querySelector('#resGoogle');
+  if (cat) q = `${cat.words[cat.words.length - 1]}`; // Google에는 영어 종류 이름으로
   if (!S.settings.googleKey) { gbox.innerHTML = '<p class="muted">Google 장소 검색을 쓰려면 메뉴 → 설정에서 Google API 키를 넣어 주세요.</p>'; return; }
   try {
     const list = await G.searchPlaces(S.settings.googleKey, q, near);
@@ -885,10 +980,23 @@ actions.faceRoute = () => {
 // ───────── 걸음 추적 ─────────
 $('btnTrack').onclick = async () => {
   if (S.tracking) return stopTracking();
+  await startTracking();
+};
+// 경로가 정해지면 걸음 추적을 저절로 시작 (아이폰은 처음 한 번은 버튼을 눌러 권한을 줘야 해서, 안 되면 안내 띠로 한 번 누르게 함)
+async function autoStartTracking() {
+  if (S.tracking || S.autoTrackAsked) return;
+  const ok = await startTracking({ quiet: true });
+  if (!ok) {
+    S.autoTrackAsked = true;
+    showBanner('걸으면 점이 따라가도록 <b>걸음 추적</b>을 켤까요? 센서 권한을 한 번 물어요.<div class="row"><button class="primary" data-act="trackNow">켜기</button><button data-act="hideBanner">나중에</button></div>');
+  }
+}
+actions.trackNow = async () => { hideBanner(); await startTracking(); };
+async function startTracking({ quiet = false } = {}) {
   const perm = await requestSensorPermission();
   if (!perm.ok) {
-    toast('동작·방향 센서 권한이 필요해요. Safari 설정에서 "동작 및 방향 접근"을 허용해 주세요', 5000);
-    return;
+    if (!quiet) toast('동작·방향 센서 권한이 필요해요. Safari 설정에서 "동작 및 방향 접근"을 허용해 주세요', 5000);
+    return false;
   }
   if (!S.heading) S.heading = new HeadingTracker({ onChange: throttle(() => { drawMarkers(); updatePanel(); }, 250) });
   if (!S.stepper) S.stepper = new StepDetector({ sensitivity: S.settings.sensitivity, onStep: onStep });
@@ -896,10 +1004,12 @@ $('btnTrack').onclick = async () => {
   S.heading.start();
   S.stepper.start();
   S.tracking = true;
+  S.trackStartSteps = S.steps;
   try { S.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 지원 안 함 */ }
-  toast(S.route ? '경로를 따라 걸으면 걸음 수로 위치가 움직여요' : '걸음 수와 방향으로 위치를 추정해요');
+  toast(S.route ? '걸음 추적을 켰어요. 걸으면 점이 경로를 따라가요' : '걸음 수와 방향으로 위치를 추정해요');
   updatePanel();
-};
+  return true;
+}
 function stopTracking() {
   S.heading?.stop();
   S.stepper?.stop();
@@ -931,6 +1041,17 @@ function stepAlongRoute(st) {
   if (S.holdAt) return; // 층 이동 확인 대기
   const before = S.progress;
   S.progress = Math.min(r.total, S.progress + st);
+  // 갈림길 확인 대기 중이면 그 지점에서 멈춤 (보여요를 누를 때까지)
+  if (S.cp) {
+    if (S.progress >= S.cp.at) {
+      S.progress = S.cp.at;
+      S.cpExtra = (S.cpExtra || 0) + 1;
+      if (S.cpExtra === 25) showCheckpoint(S.cp, true);
+    }
+  } else {
+    const cp = r.steps.find((x) => x.kind === 'turn' && x.at > 12 && x.at < r.total - 8 && !S.cpDone?.has(x.at) && x.at - S.progress <= CP_AHEAD && x.at > before - 0.01);
+    if (cp) { S.cp = cp; S.cpExtra = 0; showCheckpoint(cp); }
+  }
   // 층 이동 지점에 닿으면 멈추고 확인
   const lvStep = r.steps.find((x) => x.kind === 'level' && x.at > before - 0.01 && x.at <= S.progress);
   if (lvStep) {
@@ -948,6 +1069,12 @@ function stepAlongRoute(st) {
     drawFloor();
     drawRoute();
   }
+  // 방향을 아직 안 맞췄으면: 경로를 따라 몇 걸음 걸은 방향이 곧 통로 방향 → 저절로 맞춤
+  // (지하에서 처음 나침반 값은 자주 틀려서, 처음 값만 있는 상태면 걸은 방향을 믿음)
+  const cb = S.heading?.calibratedBy;
+  if (S.heading && (!cb || cb === '나침반(처음 값)') && S.steps - (S.trackStartSteps || 0) >= 6 && pt.bearing != null) {
+    if (S.heading.calibrate(pt.bearing, '걸은 방향(자동)')) toast('걸은 방향으로 방향을 저절로 맞췄어요');
+  }
   // 방향 확인: 통로와 비슷하면 자이로 기준을 살짝 맞추고, 반대면 경고
   const h = S.heading?.heading;
   if (h != null && pt.bearing != null) {
@@ -959,11 +1086,57 @@ function stepAlongRoute(st) {
       showBanner('경로와 다른 쪽으로 걷는 것 같아요. 휴대폰을 몸 앞쪽으로 들고 있는지 확인하고, 헷갈리면 간판을 찍어 위치를 다시 잡아 주세요.<div class="row"><button data-act="hideBanner">닫기</button></div>');
     }
   }
-  if (S.progress >= r.total - 3 && before < r.total - 3) {
+  if (!S.cp && S.progress >= r.total - 3 && before < r.total - 3) {
     showBanner(`🏁 <b>${esc(S.dest?.name || '목적지')}</b> 근처에 도착했어요.<div class="row"><button class="primary" data-act="destInfo">사진·360°로 확인</button><button data-act="hideBanner">닫기</button></div>`);
   }
 }
 actions.hideBanner = () => hideBanner();
+
+// ───────── 갈림길 확인 카드 ─────────
+// 걸음 수만으로는 오차가 쌓이므로, 꺾는 곳마다 눈에 보이는 표지로 위치를 한 번 눌러 맞춤
+const CP_AHEAD = 6; // m: 갈림길 이만큼 앞에서 물어봄
+function showCheckpoint(cp, longWait = false) {
+  const turn = cp.text.replace(/^.*앞에서 /, '');
+  const q = cp.lm ? `${esc(landmarkText(cp.lm))}${cp.lm.type ? ` <span class="muted">(${esc(cp.lm.type)})</span>` : ''}이(가) 보이나요?` : '꺾어지는 갈림길이 보이나요?';
+  showBanner(`${longWait ? '<b>한참 걸었는데 아직이에요. 혹시 지나쳤나요?</b><br>' : ''}<b>${q}</b><br>거기서 ${esc(turn)}
+    <div class="row"><button class="primary" data-act="cpHere">보여요 · 여기예요</button><button data-act="cpNotYet">아직</button><button data-act="cpPhoto">📷 간판</button></div>`);
+  drawRoute();
+  updatePanel();
+}
+function calibrateStrideTo(progress) {
+  if (!S.settings.autoCalibrateStride || !S.lastFix || S.steps - S.lastFix.steps < 20) return;
+  const walked = Math.abs(progress - S.lastFix.progress);
+  const measured = walked / (S.steps - S.lastFix.steps);
+  if (measured > 0.4 && measured < 1.0) {
+    S.settings.strideM = Math.round((stride() * 0.5 + measured * 0.5) * 100) / 100;
+    saveSettings(S.settings);
+    toast(`위치를 맞췄어요 · 보폭 ${S.settings.strideM}m로 보정`);
+    return true;
+  }
+}
+actions.cpHere = () => {
+  const cp = S.cp;
+  hideBanner();
+  if (!cp || !S.route) return;
+  if (!calibrateStrideTo(cp.at)) toast('위치를 맞췄어요');
+  S.progress = cp.at;
+  S.cpDone.add(cp.at);
+  S.cp = null;
+  const pt = pointAt(S.route, S.progress);
+  S.pos = { lat: pt.lat, lng: pt.lng };
+  S.posSource = cp.lm ? `「${cp.lm.label}」 앞 (확인)` : '갈림길 (확인)';
+  S.lastFix = { progress: S.progress, steps: S.steps };
+  map.panTo([pt.lat, pt.lng]);
+  redrawAll();
+};
+actions.cpNotYet = () => {
+  hideBanner();
+  toast('보이면 아래 안내를 눌러 주세요. 그때까지 점은 갈림길 앞에서 기다려요', 3500);
+  updatePanel();
+};
+actions.cpPhoto = () => { hideBanner(); $('btnPhoto').click(); };
+actions.cpSkip = () => { const cp = S.cp; hideBanner(); if (!cp) return; S.cpDone.add(cp.at); S.cp = null; drawRoute(); updatePanel(); };
+
 actions.levelDone = () => {
   const st = S.holdAt;
   hideBanner();
@@ -988,10 +1161,17 @@ actions.levelNotYet = () => {
   toast('층 이동을 마치면 아래 안내를 눌러 확인해 주세요');
 };
 $('instruction').onclick = () => {
+  if (S.cp) { showCheckpoint(S.cp); return; }
   if (S.holdAt) {
     showBanner(`<b>${esc(S.holdAt.text)}</b><div class="row"><button class="primary" data-act="levelDone">${levelName(S.holdAt.toLevel)} 도착</button><button data-act="levelNotYet">아직</button></div>`);
   } else if (S.route) {
-    openSheet('경로 안내', `<ul class="list">${S.route.steps.map((st) => `<li><div class="t">${esc(st.text)}</div><div class="s">${fmtDist(st.at)} 지점 · ${levelName(st.level)}</div></li>`).join('')}</ul>
+    const c = S.route.conf || { share: 0, reasons: [] };
+    const sure = Math.round((1 - c.share) * 100);
+    const confHtml = `<div class="conf ${c.share > 0.25 ? 'low' : ''}"><b>경로 데이터: 확실 ${sure}%${c.share > 0.01 ? ` · 추정 ${100 - sure}%` : ''}</b>
+      ${c.reasons.length ? `<div class="s">추정 이유: ${esc(c.reasons.join(', '))} (지도에 주황 점선)</div>` : '<div class="s">모든 구간이 층 정보가 있는 통로 데이터로 이어져요.</div>'}
+      ${S.dest?.level == null ? '<div class="s">목적지 층은 추정이에요.</div>' : ''}
+      ${S.pos && S.dest ? `<div class="s"><a href="${esc(G.googleDirectionsLink(S.pos, S.dest))}" target="_blank" rel="noopener">구글 길찾기로 비교하기</a> (지하 통로는 구글도 부정확할 수 있어요)</div>` : ''}</div>`;
+    openSheet('경로 안내', `${confHtml}<ul class="list">${S.route.steps.map((st) => `<li><div class="t">${esc(st.text)}</div><div class="s">약 ${Math.max(1, Math.round(st.at / stride()))}걸음째 (${fmtDist(st.at)}) · ${levelName(st.level)}</div></li>`).join('')}</ul>
       <div class="btns"><button class="btn" data-act="reroute">지금 위치에서 다시 계산</button><button class="btn danger" data-act="clearRoute">안내 끝내기</button></div>`);
   } else {
     const g = nextStepGuide();
@@ -1003,7 +1183,7 @@ $('instruction').onclick = () => {
   }
 };
 actions.reroute = () => { closeSheet(); computeRoute(); };
-actions.clearRoute = () => { closeSheet(); S.route = null; S.holdAt = null; hideBanner(); redrawAll(); };
+actions.clearRoute = () => { closeSheet(); S.route = null; S.holdAt = null; S.cp = null; hideBanner(); redrawAll(); };
 
 // 자유 모드: 방향 + 보폭으로 이동하고 가까운 통로에 붙임
 let warnedNoHeading = false;
@@ -1063,7 +1243,7 @@ actions.destInfo = async () => {
       ${S.pos ? `<a class="btn" href="${esc(G.googleDirectionsLink(S.pos, d))}" target="_blank" rel="noopener">구글 길찾기</a>` : ''}
     </div>
     <h3 style="font-size:15px;margin:8px 0">사진</h3><div id="destPhotos"><p class="muted"><span class="spinner"></span>불러오는 중…</p></div>
-    <h3 style="font-size:15px;margin:14px 0 4px">목적지에 서서 360° 둘러보기</h3><div id="panoInfo" class="muted"><span class="spinner"></span>가까운 360° 사진을 찾는 중…</div><div id="pano"></div>`);
+    <h3 style="font-size:15px;margin:14px 0 4px">목적지 근처 360° 둘러보기</h3><p class="muted" style="margin:0 0 4px">Google 거리뷰는 대부분 지상이나 가게 안에서 찍은 사진이에요. 지하 통로에는 거의 없어서, 가장 가까운 지상 사진이 나올 수 있어요.</p><div id="panoInfo" class="muted"><span class="spinner"></span>가까운 360° 사진을 찾는 중…</div><div id="pano"></div>`);
   const key = S.settings.googleKey;
   if (!key) {
     body.querySelector('#destPhotos').innerHTML = '<p class="muted">사진과 360° 보기는 Google API 키가 필요해요 (메뉴 → 설정). 위의 "구글 지도에서 열기"로도 볼 수 있어요.</p>';
@@ -1078,7 +1258,7 @@ actions.destInfo = async () => {
     const info = body.querySelector('#panoInfo');
     if (!info?.isConnected) return;
     if (!pano) {
-      info.textContent = '근처에 360° 사진이 없어요. 지하는 Google 거리뷰가 없는 곳이 많아요.';
+      info.textContent = '근처에 360° 사진이 없어요. 위의 사진이나 "구글 지도에서 열기"로 확인해 주세요.';
       body.querySelector('#pano').remove();
       return;
     }
@@ -1425,7 +1605,13 @@ actions.strideCalClear = () => {
 actions.closeSheet = () => closeSheet();
 actions.settings = () => {
   const s = S.settings;
-  openSheet('설정', `<form class="form" id="settingsForm">
+  const has = (k) => (k ? '✅ 켜짐' : '⚪ 꺼짐 (키 없음)');
+  openSheet('설정', `<div class="keyStatus">
+    <div><b>키 없이 되는 것</b> · 지도 받기, 층별 지하 지도, 길찾기, 걸음 추적, 지도에서 위치 찍기, 한국어·종류 검색</div>
+    <div><b>Gemini 키</b> ${has(s.geminiKey)} · 간판 사진으로 위치 잡기</div>
+    <div><b>Google 키</b> ${has(s.googleKey)} · Google 장소 검색, 목적지·가게 사진, 360° 보기</div>
+  </div>
+  <form class="form" id="settingsForm">
     <label>Google API 키 (장소 검색·사진·360°·구글 배경지도)</label>
     <input type="password" name="googleKey" value="${esc(s.googleKey)}" autocomplete="off" placeholder="AIza…">
     <div class="help">Google Cloud에서 Maps JavaScript API, Places API (New), (선택) Map Tiles API를 켜고 만든 키. README 참고.</div>

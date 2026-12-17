@@ -96,7 +96,7 @@ button.round { width: 46px; height: 46px; border: none; border-radius: 23px; bac
 .me-icon.other-floor { opacity: .4; }
 .dest-icon { font-size: 30px; line-height: 30px; text-shadow: 0 1px 2px rgba(0,0,0,.4); }
 .lvl-icon { background: #fff; border: 2px solid var(--blue); color: var(--blue); border-radius: 10px; font-size: 12px; font-weight: 700; padding: 1px 5px; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,.3); }
-.poi-label { background: rgba(255,255,255,.85); border: none; box-shadow: none; font-size: 11px; padding: 0 3px; color: #3c4043; }
+.poi-label { background: rgba(255,255,255,.94); border: none; box-shadow: 0 0 0 1px rgba(0,0,0,.08); font-size: 13px; font-weight: 600; padding: 0 4px; color: #202124; border-radius: 3px; }
 .poi-label::before { display: none; }
 .leaflet-popup-content { margin: 10px 12px; font-size: 14px; }
 .leaflet-popup-content .btns { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
@@ -117,3 +117,39 @@ button.round.surface { font-size: 13px; font-weight: 600; color: #5f6368; }
 button.round.surface.on { background: var(--blue); color: #fff; }
 .ug-name { background: none; border: none; }
 .ug-name span { display: inline-block; transform: translate(-50%, -50%); white-space: nowrap; font-size: 11px; font-weight: 600; color: #3c4043; background: rgba(255,255,255,.8); padding: 0 4px; border-radius: 3px; pointer-events: none; }
+
+h3.sub { font-size: 14px; margin: 12px 0 4px; color: var(--gray); }
+.chips.cats .chip { font-size: 14px; padding: 7px 11px; background: #fff; }
+
+/* 경로 확실성 */
+.conf { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin: 0 0 10px; font-size: 13px; background: #f8f9fa; }
+.conf.low { border-color: #f9ab00; background: #fff8e1; }
+.conf ul { margin: 4px 0 0; padding-left: 18px; }
+/* 갈림길 확인 카드가 떠 있을 때 */
+#instruction.cp { background: #b06000; }
+.cp-mark { background: #fff8e1; border: 2px solid #e37400; color: #202124; border-radius: 10px; font-size: 14px; font-weight: 700; padding: 2px 7px; white-space: nowrap; box-shadow: 0 1px 4px rgba(0,0,0,.35); }
+
+/* 범례 */
+#legend { position: fixed; left: 8px; bottom: calc(196px + var(--safe-b)); z-index: 999; background: rgba(255,255,255,.95); border-radius: 10px; box-shadow: 0 1px 5px rgba(0,0,0,.25); padding: 6px 8px; font-size: 12px; color: #3c4043; }
+#legend .lg { display: flex; align-items: center; gap: 6px; line-height: 18px; }
+#legend i.d { width: 10px; height: 10px; border-radius: 5px; border: 1.5px solid #fff; box-shadow: 0 0 0 1px #bbb; }
+#legend i.l { width: 18px; height: 5px; border-radius: 2px; }
+#legend i.l.dash { background: repeating-linear-gradient(90deg, #e37400 0 4px, transparent 4px 8px); }
+#legend button { border: none; background: none; color: var(--blue); font-size: 12px; font-weight: 600; padding: 2px 0 0; }
+#legend.mini { padding: 4px 8px; }
+#legend.mini button { padding: 0; }
+
+/* 설정: 키별로 되는 것 */
+.keyStatus { background: var(--soft); border-radius: 10px; padding: 8px 10px; font-size: 13px; line-height: 1.5; margin-bottom: 4px; }
+.keyStatus div + div { margin-top: 4px; }
+
+/* 안내 중: 화면 단순화 */
+body.nav #searchForm, body.nav #btnHistory, body.nav #btnPick, body.nav #btnHeading { display: none; }
+body.nav #topbar { justify-content: flex-end; }
+body.nav #actions { grid-template-columns: repeat(3, 1fr); }
+body.nav #stPos, body.nav #stSteps, body.nav #stHeading:not(.warn) { display: none; }
+body.nav #instruction { padding: 14px 14px; }
+body.nav #instrIcon { font-size: 40px; width: 46px; }
+body.nav #instrText { font-size: 22px; }
+body.nav #instrSub { font-size: 14px; }
+body.nav #banner { top: calc(66px + var(--safe-t)); }

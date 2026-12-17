@@ -1,7 +1,7 @@
 // 층을 고려한 보행 경로 계산 (A*) 과 안내 문장 만들기
 import { distance, bearing, angleDiff, projectToSegment, fmtDist } from './geo.js';
 import { levelName } from './levels.js';
-import { poiLabel } from './osm.js';
+import { poiLabel, typeKo } from './osm.js';
 
 /** 간이 이진 힙 */
 class Heap {
@@ -274,15 +274,33 @@ function buildRouteGeometry(area, ids, edgesOnPath, pos, startLevel, goalLevel, 
   return route;
 }
 
+/** 일본어 이름이면 영어 이름을 함께 (간판에 영어가 같이 적힌 경우가 많음) */
+export function landmarkInfo(poi) {
+  const main = poi.nameKo || poiLabel(poi);
+  const en = poi.nameEn && poi.nameEn !== main && /[^\x00-\x7f]/.test(main) ? poi.nameEn : '';
+  return { id: poi.id, label: main, en, type: typeKo(poi.type), lat: poi.lat, lng: poi.lng };
+}
+export function landmarkText(lm) {
+  return lm ? `「${lm.label}」${lm.en ? `(${lm.en})` : ''}` : '';
+}
+
+/**
+ * 갈림길 근처에서 눈에 잘 띄는 표지 고르기.
+ * 출구 번호·역 출입구가 가장 좋고(안내판에 크게 적힘), 다음이 이름 있는 가게.
+ */
 function nearbyLandmark(area, p, level, maxDist = 20) {
   let best = null;
   for (const poi of area.pois) {
-    if (!poi.name && !poi.ref) continue;
+    if (!poi.name && !poi.ref && !poi.nameEn) continue;
     if (level != null && !poi.levelGuessed && !poi.levels.includes(level)) continue;
     const d = distance(p, poi);
-    if (d <= maxDist && (!best || d < best.d)) best = { poi, d };
+    if (d > maxDist) continue;
+    const exit = (poi.type || '').includes('출입구') || poi.type === '역';
+    // 거리 + 종류 가산: 출구는 10m 더 가까운 것처럼, 층이 확실하면 3m
+    const score = d - (exit ? 10 : 0) - (poi.levelGuessed ? 0 : 3) - (poi.nameEn ? 2 : 0);
+    if (!best || score < best.score) best = { poi, d, score };
   }
-  return best ? poiLabel(best.poi) : null;
+  return best ? landmarkInfo(best.poi) : null;
 }
 
 const KIND_WORD = { steps: '계단으로', escalator: '에스컬레이터로', elevator: '엘리베이터로' };
@@ -295,6 +313,7 @@ export function buildInstructions(area, route) {
   out.push({ at: 0, level: segs[0].level, text: `${levelName(segs[0].level)}에서 출발` });
   let acc = 0;
   let prevBear = null;
+  let prevName = '';
   for (let i = 0; i < segs.length; i++) {
     const sg = segs[i];
     const prev = segs[i - 1];
@@ -332,18 +351,22 @@ export function buildInstructions(area, route) {
           : d > 0 ? (d > 120 ? '오른쪽 뒤로 꺾으세요' : '오른쪽으로 도세요')
           : (d < -120 ? '왼쪽 뒤로 꺾으세요' : '왼쪽으로 도세요');
         const lm = nearbyLandmark(area, sg.from, sg.level);
+        const via = sg.edge.name && sg.edge.name !== prevName ? sg.edge.name : '';
         out.push({
-          at, level: sg.level, kind: 'turn', dir: d, point: sg.from,
-          text: `${lm ? `「${lm}」 근처에서 ` : ''}${turn}`,
+          at, level: sg.level, kind: 'turn', dir: d, point: sg.from, lm, via,
+          text: `${lm ? `${landmarkText(lm)} 앞에서 ` : ''}${turn}${via ? ` (「${via}」 쪽)` : ''}`,
         });
         acc = 0;
       }
     }
     acc += sg.len;
     prevBear = b;
+    if (!sg.edge.connector && sg.edge.kind !== 'approach') prevName = sg.edge.name || prevName;
   }
   const lm = nearbyLandmark(area, route.points[route.points.length - 1], route.endLevel, 25);
-  out.push({ at: route.total, level: route.endLevel, kind: 'arrive', text: `도착${lm ? ` (「${lm}」 근처)` : ''}` });
+  out.push({ at: route.total, level: route.endLevel, kind: 'arrive', lm, text: `도착${lm ? ` (${landmarkText(lm)} 근처)` : ''}` });
+  // 층 이동 지점에도 가까운 표지를 붙여 둠 (확인 카드용)
+  for (const st of out) if (st.kind === 'level' && st.point && !st.lm) st.lm = nearbyLandmark(area, st.point, st.level, 15);
   // 각 안내까지의 거리 문구
   for (let i = 0; i < out.length - 1; i++) out[i].distToNext = out[i + 1].at - out[i].at;
   return out;
@@ -403,4 +426,34 @@ export function summarize(route) {
   const changes = route.steps.filter((x) => x.kind === 'level').length;
   const z = zoneShare(route);
   return `${fmtDist(route.total)} · 약 ${Math.max(1, Math.round(route.total / 70))}분${changes ? ` · 층 이동 ${changes}번` : ''} · 지하 ${Math.round(z.under * 100)}%`;
+}
+
+/**
+ * 경로 데이터가 얼마나 믿을 만한지.
+ * 추정 구간: 길 데이터 밖을 가로지르는 구간, 층 정보가 없는 실내·지하 통로, 계단 없이 층이 바뀌는 곳.
+ * @returns {{ uncertainM, share, spans: Array<[number, number]>, reasons: string[] }}
+ */
+export function routeConfidence(route) {
+  const spans = [];
+  const reasons = new Set();
+  let unc = 0;
+  const mark = (s0, s1, why) => {
+    unc += s1 - s0;
+    reasons.add(why);
+    const last = spans[spans.length - 1];
+    if (last && s0 - last[1] < 1) last[1] = s1; else spans.push([s0, s1]);
+  };
+  route.segments.forEach((sg, i) => {
+    const s0 = route.cum[sg.i ?? i], s1 = s0 + sg.len;
+    const e = sg.edge;
+    if (!e) return;
+    if (e.kind === 'approach' && sg.len > 15) mark(s0, s1, '길 데이터 밖을 가로지름');
+    else if (e.levelGuessed && (e.indoor || sg.level < 0)) mark(s0, s1, '층 정보 없는 통로');
+    else {
+      const prev = route.segments[i - 1];
+      if (prev && prev.edge && !prev.edge.connector && !e.connector && prev.level !== sg.level) mark(s0, Math.min(s1, s0 + 10), '계단 없이 층이 바뀜');
+    }
+  });
+  const share = route.total ? unc / route.total : 0;
+  return { uncertainM: unc, share, spans, reasons: [...reasons] };
 }

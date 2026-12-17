@@ -153,6 +153,7 @@ function poiType(t) {
 }
 
 const FOOT_OK = ['yes', 'designated', 'permissive', 'official'];
+const UNNAMED_OK = new Set(['amenity:toilets', 'amenity:locker', 'amenity:luggage_locker', 'amenity:left_luggage', 'amenity:atm', 'amenity:information']);
 
 function isWalkable(t) {
   if (t.area === 'yes' && t.highway !== 'pedestrian') return false;
@@ -292,7 +293,9 @@ export function buildArea(json, bbox) {
   // 관심 지점(POI)
   for (const el of json.elements || []) {
     const t = el.tags || {};
-    if (!t.name && !t.ref && !t['name:ja'] && !t['name:en'] && t.highway !== 'elevator') continue;
+    // 이름 없는 장소는 버리되, 화장실·코인로커·ATM·엘리베이터·출입구처럼 종류만으로 쓸모 있는 것은 남김
+    const useful = t.highway === 'elevator' || t.tourism === 'information' || UNNAMED_OK.has(`amenity:${t.amenity}`) || t.entrance === 'main' || t.railway === 'subway_entrance' || t.railway === 'train_station_entrance';
+    if (!t.name && !t.ref && !t['name:ja'] && !t['name:en'] && !useful) continue;
     const lat = el.lat ?? el.center?.lat;
     const lon = el.lon ?? el.center?.lon;
     if (lat == null || lon == null) continue;
@@ -396,10 +399,28 @@ export function norm(s) {
   return String(s || '').normalize('NFKC').toLowerCase().replace(/[\s・·\-_'"「」『』()（）]/g, '');
 }
 
+// 종류 이름(한국어). 이름 없는 화장실 같은 장소의 표시용
+const TYPE_KO = {
+  'amenity:toilets': '화장실', 'amenity:locker': '코인로커', 'amenity:luggage_locker': '코인로커', 'amenity:left_luggage': '짐 보관소',
+  'amenity:atm': 'ATM', 'amenity:bank': '은행', 'amenity:pharmacy': '약국', 'shop:chemist': '드럭스토어', 'amenity:cafe': '카페',
+  'amenity:restaurant': '식당', 'amenity:fast_food': '패스트푸드', 'amenity:food_court': '푸드코트', 'shop:convenience': '편의점',
+  'tourism:information': '안내소', 'amenity:information': '안내소', '엘리베이터': '엘리베이터', '출입구': '출입구', '역 출입구': '역 출입구', '역': '역',
+  'shop:department_store': '백화점', 'shop:mall': '쇼핑몰', 'shop:supermarket': '슈퍼마켓', 'shop:clothes': '옷 가게', 'shop:shoes': '신발 가게',
+  'shop:bakery': '빵집', 'shop:cosmetics': '화장품', 'amenity:bar': '바', 'amenity:pub': '술집', 'tourism:hotel': '호텔',
+  'amenity:vending_machine': '자판기', 'amenity:charging_station': '충전소',
+};
+export function typeKo(type) {
+  if (!type) return '';
+  if (TYPE_KO[type]) return TYPE_KO[type];
+  if (type.startsWith('shop:')) return '가게';
+  if (type.startsWith('amenity:')) return '시설';
+  return type;
+}
+
 export function poiLabel(p) {
   const nm = p.name || p.nameJa || p.nameEn || p.nameKo || p.brand || '';
   const ref = p.ref ? ` (${p.ref})` : '';
-  return (nm + ref).trim() || p.type || '이름 없음';
+  return (nm + ref).trim() || typeKo(p.type) || '이름 없음';
 }
 
 /** 이름으로 POI 검색. near가 있으면 가까운 순으로 가중 */
