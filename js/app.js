@@ -7,6 +7,7 @@ import { undergroundReport, describeUnderground } from './underground.js';
 import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
 import { StrideCalibrator, averageStride } from './stridecal.js';
 import { fileToJpegBase64, locateFromPhoto } from './vision.js';
+import { locateBySigns } from './signfix.js';
 import * as G from './google.js';
 import { loadSettings, saveSettings, areaStore, lastArea } from './store.js';
 import { routeHistory } from './history.js';
@@ -32,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '14 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '15 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -561,7 +562,7 @@ function nextStepGuide() {
   if (!S.dest) return { icon: '🔍', text: '위 검색창에서 목적지를 찾아 주세요', sub: '가게 이름, 역 이름, 출구 번호 모두 돼요', act: 'search' };
   if (!S.pos) {
     const fl = S.dest.level != null ? ` (${levelName(S.dest.level)})` : '';
-    return { icon: '📍', text: '이제 지금 위치를 잡아 주세요', sub: `🎯 ${S.dest.name || '목적지'}${fl} · 📷 간판 찍기 또는 📍 지도에서 누르기 (먼저 층을 골라요)`, act: 'pick' };
+    return { icon: '📍', text: '이제 지금 위치를 잡아 주세요', sub: `🎯 ${S.dest.name || '목적지'}${fl} · 📷 간판 찍기·이름 입력 또는 📍 지도에서 누르기 (먼저 층을 골라요)`, act: 'pick' };
   }
   return { icon: '⚠️', text: '경로를 찾지 못했어요', sub: '눌러서 다시 계산 · 지도 범위를 넓혀 받으면 나아질 수 있어요', act: 'reroute' };
 }
@@ -850,23 +851,107 @@ $('photoInput').onchange = async (e) => {
         <div class="s">${esc(m.poi.type)} · ${m.poi.levelGuessed ? '층?' : m.poi.levels.map(levelName).join('·')} · ${esc(m.reason)}</div>
         <div class="btns"><button class="btn primary" data-act="visionPick" data-i="${i}">여기 맞아요</button></div></li>`).join('')}</ul>`
         : '<p class="muted">받아 둔 지도 데이터에서 맞는 곳을 찾지 못했어요. 아래 글자를 눌러 다시 찾아 보세요.</p>'}
-      ${chips.length ? `<p class="muted">사진에서 읽은 글자 (누르면 검색)</p><div class="chips">${chips.map((t) => `<button class="chip" data-act="chipSearch" data-q="${esc(t)}">${esc(t)}</button>`).join('')}</div>` : ''}
+      ${chips.length ? `<p class="muted">사진에서 읽은 글자 (누르면 아래 입력칸에 들어가요)</p><div class="chips">${chips.map((t) => `<button class="chip" data-act="chipAdd" data-q="${esc(t)}">${esc(t)}</button>`).join('')}</div>` : ''}
       ${signInputHtml()}`;
   } catch (err) {
     out.innerHTML = `<p class="muted">사진 읽기 실패: ${esc(err.message)}</p>${signInputHtml()}`;
   }
 };
-function signInputHtml() {
-  return `<form class="form" id="signForm"><label>보이는 간판·출구 이름 직접 입력</label><input type="text" id="signText" placeholder="예: 出口 A3, ユニクロ, 스타벅스"><div class="btns" style="margin-top:8px"><button class="btn primary" type="submit">찾기</button></div></form>`;
+// ───────── 간판 이름으로 위치 잡기 (여러 개) ─────────
+const SIGN_MAX = 5;
+function signRowHtml(v = '') {
+  return `<input type="text" class="signText" value="${esc(v)}" placeholder="예: 出口 A3, ユニクロ, 스타벅스" autocomplete="off" enterkeyhint="next">`;
 }
+function signInputHtml(prefill = []) {
+  const rows = prefill.slice(0, SIGN_MAX);
+  while (rows.length < 2) rows.push('');
+  return `<form class="form" id="signForm"><label>지금 보이는 간판·출구 이름 (2개 이상이면 더 정확해요)</label>
+    <div id="signRows">${rows.map(signRowHtml).join('')}</div>
+    <div class="btns" style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+      <button class="btn" type="button" data-act="signAdd">+ 간판 더 넣기</button>
+      <button class="btn primary" type="submit">이 간판들로 위치 찾기</button>
+    </div>
+    <div class="help">같은 이름 가게(체인점)가 여러 곳이어도, 함께 보이는 간판들이 서로 가까이 모인 곳을 찾아 위치를 좁혀요. 한국어로 써도 돼요.</div>
+  </form><div id="signOut"></div>`;
+}
+function openSignSheet(prefill = []) {
+  const body = openSheet('간판 이름으로 위치 잡기', `<p class="muted" style="margin-top:0">${levelName(S.chosenLevel ?? S.level)}에서 찾아요. 사진 없이, 눈에 보이는 간판이나 출구 번호를 적어 주세요.</p>${signInputHtml(prefill)}`);
+  setTimeout(() => body.querySelector('.signText')?.focus(), 50);
+}
+actions.signAdd = () => {
+  const rows = document.getElementById('signRows');
+  if (!rows) return;
+  if (rows.querySelectorAll('.signText').length >= SIGN_MAX) { toast(`간판은 ${SIGN_MAX}개까지 넣을 수 있어요`); return; }
+  rows.insertAdjacentHTML('beforeend', signRowHtml());
+  rows.lastElementChild.focus();
+};
+actions.chipAdd = (d) => {
+  const rows = document.getElementById('signRows');
+  if (!rows) return;
+  const inputs = [...rows.querySelectorAll('.signText')];
+  if (inputs.some((i) => i.value.trim() === d.q)) return;
+  let el = inputs.find((i) => !i.value.trim());
+  if (!el) {
+    if (inputs.length >= SIGN_MAX) { toast(`간판은 ${SIGN_MAX}개까지 넣을 수 있어요`); return; }
+    rows.insertAdjacentHTML('beforeend', signRowHtml());
+    el = rows.lastElementChild;
+  }
+  el.value = d.q;
+};
+actions.chipSearch = (d) => actions.chipAdd(d);
+function signLevel() { return S.chosenLevel ?? (S.pos ? S.posLevel : S.level); }
+function runSignLocate(texts) {
+  const out = document.getElementById('signOut');
+  if (!out) return;
+  if (!S.area) { out.innerHTML = '<p class="muted">먼저 메뉴 → "이 지역 지도 받기"를 해 주세요.</p>'; return; }
+  const lv = signLevel();
+  const near = S.pos || (() => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; })();
+  const r = locateBySigns(S.area, texts, { level: lv, near });
+  S.signResult = r;
+  const n = texts.length;
+  const miss = r.missing.length ? `<p class="muted">받아 둔 지도에 없는 이름: ${r.missing.map((t) => `「${esc(t)}」`).join(' ')} — 다른 표기(영어·일본어)로 적어 보세요.</p>` : '';
+  if (!r.results.length) {
+    out.innerHTML = `${miss}<p class="muted">맞는 곳을 찾지 못했어요. 출구 번호나 큰 가게 이름을 넣어 보거나, 📍 지도에서 위치 찍기를 써 주세요.</p>`;
+    return;
+  }
+  const single = r.results[0].picks.length === 1;
+  let head = '';
+  if (single && r.results.length > 1) head = `<p><b>같은 이름이 ${r.results.length}곳 있어요.</b> ${n < 2 ? '함께 보이는 간판을 하나 더 넣으면 하나로 좁혀져요.' : '넣은 간판들이 서로 멀어서 함께 맞추지 못했어요.'}</p>`;
+  else if (!single && r.results.length === 1) head = `<p><b>넣은 간판 ${r.results[0].picks.length}개가 함께 보이는 곳은 한 곳이에요.</b></p>`;
+  else if (!single) head = `<p><b>간판들이 함께 보이는 곳이 ${r.results.length}곳 있어요.</b> 위쪽일수록 더 잘 맞아요.</p>`;
+  out.innerHTML = `${head}${miss}<ul class="list">${r.results.map((c, i) => {
+    const names = c.picks.map((p) => `「${esc(poiLabel(p.poi))}」`).join(' + ');
+    const lvs = [...new Set(c.picks.flatMap((p) => (p.poi.levelGuessed ? [] : p.poi.levels)))];
+    const facts = [
+      c.picks.length > 1 ? `간판끼리 ${fmtDist(c.spread)} 안` : esc(typeKo(c.picks[0].poi.type)),
+      lvs.length ? lvs.map(levelName).join('·') : '층 정보 없음',
+      c.distFromNear != null ? `${S.pos ? '지금 위치' : '지도 가운데'}에서 ${fmtDist(c.distFromNear)}` : '',
+      c.unused?.length ? `${c.unused.map((t) => `「${esc(t)}」`).join(' ')}은 멀어서 뺐어요` : '',
+    ].filter(Boolean).join(' · ');
+    return `<li><div class="t">${i === 0 && !single ? '⭐ ' : ''}${names}</div><div class="s">${facts}</div>
+      <div class="btns"><button class="btn primary" data-act="signPick" data-i="${i}">여기 맞아요</button></div></li>`;
+  }).join('')}</ul>`;
+}
+actions.signPick = (d) => {
+  const c = S.signResult?.results[Number(d.i)];
+  if (!c) return;
+  closeSheet();
+  const lv = signLevel();
+  // 간판들 가운데 자리를 그 층 통로 위로 붙임
+  const ne = nearestEdge(S.area, c.center, lv, { maxDist: 30 });
+  const q = ne && ne.edge.levels.includes(lv) ? ne.point : c.center;
+  const label = c.picks.map((p) => `「${poiLabel(p.poi)}」`).join('·');
+  setPosition(q, lv, c.picks.length > 1 ? `${label} 간판 사이` : `${label} 간판 근처`);
+};
 document.addEventListener('submit', (e) => {
   if (e.target.id === 'signForm') {
     e.preventDefault();
-    const q = e.target.querySelector('#signText').value.trim();
-    if (q) runSearch(q, 'pos');
+    const texts = [...e.target.querySelectorAll('.signText')].map((i) => i.value.trim()).filter(Boolean);
+    if (!texts.length) { toast('보이는 간판 이름을 하나 이상 넣어 주세요'); return; }
+    document.activeElement?.blur?.();
+    runSignLocate(texts);
   }
 });
-actions.chipSearch = (d) => runSearch(d.q, 'pos');
 actions.visionPick = (d) => {
   const m = S.vision?.matches[Number(d.i)];
   if (!m) return;
@@ -887,7 +972,8 @@ function askFloor(next, { extra = [], def: wanted = null, title = '지금 몇 �
   const choices = [...new Set([...extra.filter((l) => l > 0), ...floorChoices()])].sort((a, b) => b - a);
   const def = wanted != null && choices.includes(wanted) ? wanted
     : S.chosenLevel != null && choices.includes(S.chosenLevel) ? S.chosenLevel : choices.includes(-1) ? -1 : 0;
-  showBanner(`<b>${esc(title)}</b><div class="row floorPick">${choices.map((l) => `<button class="${l === def ? 'primary' : ''}" data-act="chooseFloor" data-lv="${l}" data-next="${next}">${levelName(l)}</button>`).join('')}</div><div class="row"><button data-act="cancelPick">취소</button></div>`);
+  const alt = next === 'photo' ? '<button data-act="signInstead">✏️ 사진 대신 이름 입력</button>' : next === 'signs' ? '<button data-act="photoInstead">📷 사진으로</button>' : '';
+  showBanner(`<b>${esc(title)}</b>${next === 'signs' ? '<br><span class="muted">보이는 간판 이름을 적어서 위치를 잡아요</span>' : ''}<div class="row floorPick">${choices.map((l) => `<button class="${l === def ? 'primary' : ''}" data-act="chooseFloor" data-lv="${l}" data-next="${next}">${levelName(l)}</button>`).join('')}</div><div class="row">${alt}<button data-act="cancelPick">취소</button></div>`);
 }
 // 검색 결과·장소에서 "지금 여기"를 고른 경우: 그 장소의 층을 그대로 쓰지 않고 지금 서 있는 층을 물음
 // (예: 2층에 프런트가 있는 호텔 '앞'에 서 있으면 실제로는 1F)
@@ -903,9 +989,17 @@ actions.chooseFloor = (d) => {
   S.level = lv;
   S.showAllFloors = false;
   redrawAll();
-  if (d.next === 'photo') {
+  if (d.next === 'photo' && !S.settings.geminiKey) {
+    // Gemini 키가 없으면 사진을 읽을 수 없으니 바로 이름 입력으로
+    hideBanner();
+    openSignSheet();
+    toast('Gemini 키가 없어 사진 대신 간판 이름을 적어 주세요', 3500);
+  } else if (d.next === 'photo') {
     hideBanner();
     $('photoInput').click(); // 버튼을 누른 그 순간에 카메라를 열어야 Safari가 허용함
+  } else if (d.next === 'signs') {
+    hideBanner();
+    openSignSheet();
   } else if (d.next === 'here' && S.pendingHere) {
     hideBanner();
     const t = S.pendingHere;
@@ -924,6 +1018,8 @@ $('btnPhoto').onclick = () => {
   if (!S.area) { toast('먼저 메뉴 → "이 지역 지도 받기"를 해 주세요'); return; }
   askFloor('photo');
 };
+actions.signInstead = () => askFloor('signs');
+actions.photoInstead = () => askFloor('photo');
 actions.cancelPick = () => { S.pick = null; S.pendingHere = null; hideBanner(); };
 map.on('click', (e) => {
   if (!S.pick) return;

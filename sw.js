@@ -1,12 +1,12 @@
 // 서비스 워커: 앱 파일과 본 지도 타일을 저장해 지하(인터넷 약함)에서도 열리게 함
-const VERSION = 'ugnav-v14';
+const VERSION = 'ugnav-v15';
 const SHELL = [
   './', './index.html', './style.css', './manifest.webmanifest',
   './vendor/leaflet.js', './vendor/leaflet.css',
   './vendor/images/marker-icon.png', './vendor/images/marker-shadow.png', './vendor/images/layers.png',
   './js/app.js', './js/geo.js', './js/levels.js', './js/osm.js', './js/route.js', './js/pdr.js',
   './js/vision.js', './js/google.js', './js/store.js', './js/stridecal.js', './js/underground.js',
-  './js/history.js', './js/kosearch.js',
+  './js/history.js', './js/kosearch.js', './js/signfix.js',
   './js/areas.js',
   './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png',
 ];
