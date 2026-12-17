@@ -31,6 +31,8 @@ const S = {
   wakeLock: null,
 };
 
+const APP_VERSION = '10 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
 let baseLayer = null;
@@ -76,6 +78,9 @@ function applyBaseVisibility() {
     btn.setAttribute('aria-pressed', S.settings.showSurface ? 'true' : 'false');
     btn.title = S.settings.showSurface ? '지상 지도 끄기' : '지상 지도 켜기';
   }
+  // 지상 배경지도는 확대 한계(19)를 넘으면 흐려지므로 20까지만, 지하 지도는 21까지
+  const maxZ = ug ? 21 : 20;
+  if (map.getMaxZoom() !== maxZ) map.setMaxZoom(maxZ);
   if (!baseLayer) return;
   if (ug) {
     if (map.hasLayer(baseLayer)) map.removeLayer(baseLayer);
@@ -125,6 +130,20 @@ function showBanner(html) {
   b.hidden = false;
 }
 function hideBanner() { $('banner').hidden = true; }
+
+// iPhone Safari는 user-scalable=no를 무시해서 화면 전체가 확대될 수 있음 → 막고, 확대돼 있으면 되돌림
+for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+document.addEventListener('touchmove', (e) => { if (e.scale !== undefined && e.scale !== 1) e.preventDefault(); }, { passive: false });
+function resetPageZoom() {
+  const vv = window.visualViewport;
+  if (!vv || vv.scale <= 1.01) return;
+  const meta = document.querySelector('meta[name=viewport]');
+  const c = meta.content;
+  meta.content = c + ', maximum-scale=1';
+  setTimeout(() => { meta.content = c; window.scrollTo(0, 0); }, 300);
+}
+window.visualViewport?.addEventListener('resize', () => setTimeout(resetPageZoom, 400));
+setTimeout(resetPageZoom, 500);
 
 // 버튼 동작은 data-act 로 한 곳에서 처리
 const actions = {};
@@ -255,20 +274,46 @@ function drawFloor() {
     if (connectors.length) L.polyline(connectors, { color: '#f29900', weight: 5, opacity: 0.9, interactive: false }).addTo(floorLayer);
   }
   // 가게·출구 표시
-  const bounds = map.getBounds().pad(0.3);
-  let n = 0;
+  // 점이 겹쳐 지도를 가리지 않게: 줌이 낮으면 출구·역만, 화면에서 서로 가까운 점은 하나만 그림
+  const bounds = map.getBounds().pad(0.1);
+  const kindOf = (p) => (p.type.includes('출입구') || p.type === '역' ? 'exit' : p.type.startsWith('shop') ? 'shop' : 'other');
+  const minZoom = { exit: 16, shop: 18, other: 19 };
+  const order = { exit: 0, shop: 1, other: 2 };
+  const cand = [];
   for (const p of a.pois) {
-    const onLevel = p.levels.includes(lv);
-    if (!onLevel) continue;
+    if (!p.levels.includes(lv)) continue;
+    const k = kindOf(p);
+    if (zoom < minZoom[k]) continue;
     if (!bounds.contains([p.lat, p.lng])) continue;
-    if (++n > 600) break;
-    const isExit = p.type.includes('출입구') || p.type === '역';
+    cand.push({ p, k, named: p.name || p.nameEn ? 0 : 1 });
+  }
+  cand.sort((x, y) => order[x.k] - order[y.k] || x.named - y.named);
+  const gap = 16; // 화면 픽셀: 이보다 가까운 점은 건너뜀
+  const used = new Set();
+  const labels = [];
+  const r = zoom >= 20 ? 5 : 4;
+  let n = 0;
+  for (const { p, k } of cand) {
+    const pt = map.latLngToContainerPoint([p.lat, p.lng]);
+    const gx = Math.floor(pt.x / gap), gy = Math.floor(pt.y / gap);
+    let clash = false;
+    for (let dx = -1; dx <= 1 && !clash; dx++) for (let dy = -1; dy <= 1; dy++) if (used.has(`${gx + dx},${gy + dy}`)) { clash = true; break; }
+    if (clash) continue;
+    used.add(`${gx},${gy}`);
+    if (++n > 250) break;
     const m = L.circleMarker([p.lat, p.lng], {
-      radius: isExit ? 6 : 4, color: '#fff', weight: 1,
-      fillColor: isExit ? '#188038' : p.type.startsWith('shop') ? '#c5221f' : '#1967d2', fillOpacity: 0.9,
+      radius: k === 'exit' ? r + 1 : r, color: '#fff', weight: 1.5,
+      fillColor: k === 'exit' ? '#188038' : k === 'shop' ? '#c5221f' : '#1967d2', fillOpacity: 0.9,
     }).addTo(poiLayer);
-    if (zoom >= 19 || (isExit && zoom >= 17)) {
-      m.bindTooltip(esc(poiLabel(p)), { permanent: true, direction: 'right', className: 'poi-label', offset: [4, 0] });
+    // 이름표: 서로 겹치지 않을 때만
+    if (zoom >= 19 || (k === 'exit' && zoom >= 17)) {
+      const text = poiLabel(p);
+      const wpx = Math.min(140, 8 + text.length * 7);
+      const box = { x1: pt.x + 6, y1: pt.y - 8, x2: pt.x + 6 + wpx, y2: pt.y + 8 };
+      if (!labels.some((b) => box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1)) {
+        labels.push(box);
+        m.bindTooltip(esc(text), { permanent: true, direction: 'right', className: 'poi-label', offset: [4, 0] });
+      }
     }
     m.on('click', () => poiPopup(p));
   }
@@ -1258,7 +1303,7 @@ $('btnMenu').onclick = () => {
         <div class="btns"><button class="btn" data-act="strideCal">보폭 맞추기</button></div></li>
       <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
     </ul>
-    <p class="muted">지도 데이터 © OpenStreetMap 기여자 · 사진/360° © Google 및 촬영자</p>`);
+    <p class="muted">지도 데이터 © OpenStreetMap 기여자 · 사진/360° © Google 및 촬영자 · 앱 버전 ${APP_VERSION}</p>`);
 };
 actions.download = () => { closeSheet(); setTimeout(() => downloadArea(false), 50); };
 actions.downloadForce = () => { closeSheet(); setTimeout(() => downloadArea(true), 50); };

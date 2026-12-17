@@ -5,7 +5,7 @@
 }
 [hidden] { display: none !important; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; height: 100%; overflow: hidden; font-family: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; color: var(--fg); background: var(--bg); }
+html, body { margin: 0; height: 100%; overflow: hidden; touch-action: manipulation; font-family: -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; color: var(--fg); background: var(--bg); }
 button { font: inherit; color: inherit; }
 #map { position: fixed; inset: 0; background: #e8eaed; }
 

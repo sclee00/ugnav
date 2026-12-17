@@ -1,5 +1,5 @@
 // 서비스 워커: 앱 파일과 본 지도 타일을 저장해 지하(인터넷 약함)에서도 열리게 함
-const VERSION = 'ugnav-v9';
+const VERSION = 'ugnav-v10';
 const SHELL = [
   './', './index.html', './style.css', './manifest.webmanifest',
   './vendor/leaflet.js', './vendor/leaflet.css',
@@ -48,7 +48,7 @@ self.addEventListener('fetch', (e) => {
   // 앱 파일: 네트워크 우선, 안 되면 저장본
   if (url.origin === self.location.origin) {
     e.respondWith(
-      fetch(e.request)
+      fetch(e.request, { cache: 'no-cache' }) // 브라우저 캐시(최대 10분)를 건너뛰고 새 파일 확인
         .then((res) => { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); return res; })
         .catch(() => caches.match(e.request, { ignoreSearch: true })),
     );
