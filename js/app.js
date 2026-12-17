@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '20 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '21 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -1316,7 +1316,20 @@ function simTick(force = false) {
   if (blk && sim.p >= blk.at - 0.01) {
     sim.p = blk.at;
     // 사람이 먼저 왔는데 앱의 점이 아직 뒤면 'early': 카드를 먼저 열어 맞춤
-    sim.wait = blk.kind === 'level' ? (S.holdAt ? 'level' : 'earlyLevel') : (S.cp && S.cp.at === blk.at ? 'card' : 'early');
+    // 사람이 갈림길·계단에 오면 (앱의 점이 아직 뒤여도) 그 카드를 바로 띄움: 할 일은 카드 하나
+    if (blk.kind === 'level') {
+      if (!S.holdAt) actions.levelEarly({ at: blk.at });
+      sim.wait = 'level';
+    } else {
+      if (!(S.cp && S.cp.at === blk.at)) {
+        hideBanner();
+        S.cp = blk;
+        S.cpExtra = 0;
+        showCheckpoint(blk);
+        updatePanel();
+      }
+      sim.wait = 'card';
+    }
     simRender();
     return false;
   }
@@ -1342,21 +1355,25 @@ function simRender() {
     else simMarker.setLatLng([pt.lat, pt.lng]);
   } else if (simMarker) { simMarker.remove(); simMarker = null; }
   const blk = simNextBlock(sim.p);
-  const msg = {
-    card: '가상의 사람이 갈림길에 왔어요. 카드에서 보이는 간판을 골라 주세요',
-    early: '가상의 사람은 갈림길에 왔는데 앱의 점은 아직 뒤예요. 카드를 열어 맞춰 보세요',
-    level: '가상의 사람이 층 이동을 마쳤어요. 위 카드에서 도착을 눌러 주세요',
-    earlyLevel: '가상의 사람은 층 이동하는 곳에 왔는데 앱의 점은 아직 뒤예요. 여기 왔다고 알려 맞춰 보세요',
-    arrived: '가상의 사람이 목적지에 왔어요',
-  }[sim.wait] || (blk ? `다음 ${blk.kind === 'level' ? '층 이동' : '갈림길'}까지 실제로 ${fmtDist(Math.max(0, blk.at - sim.p))}` : `도착까지 실제로 ${fmtDist(Math.max(0, S.route.total - sim.p))}`);
+  const bannerUp = !$('banner').hidden;
+  const lvTo = S.holdAt ? levelName(S.holdAt.toLevel) : '';
+  const todo = {
+    card: bannerUp ? '👆 갈림길에 왔어요. 위 노란 카드에서 보이는 간판을 하나 누르세요' : '갈림길에 왔어요. 아래 버튼으로 카드를 열어 간판을 고르세요',
+    early: '갈림길에 왔어요. 아래 버튼으로 카드를 열어 간판을 고르세요',
+    level: bannerUp ? `👆 층 이동하는 곳에 왔어요. 위 노란 카드에서 "${lvTo} 도착"을 누르세요` : '층 이동하는 곳에 왔어요. 아래 버튼으로 카드를 여세요',
+    earlyLevel: '층 이동하는 곳에 왔어요. 아래 버튼을 누르세요',
+    arrived: '🏁 목적지에 왔어요. "끝"을 누르면 시뮬레이션을 마쳐요',
+  }[sim.wait];
+  const msg = todo || (sim.running ? `걷는 중 · ${blk ? `다음 ${blk.kind === 'level' ? '층 이동' : '갈림길'}까지 ${fmtDist(Math.max(0, blk.at - sim.p))}` : `도착까지 ${fmtDist(Math.max(0, S.route.total - sim.p))}`}` : '멈춤 · ▶ 걷기를 누르면 다시 걸어요');
   bar.hidden = false;
   if (!bar.querySelector('.simHead')) { bar.innerHTML = '<div class="simHead"></div><div class="simMsg"></div><div class="simBtns"></div>'; bar._h = null; }
-  setHtml(bar.querySelector('.simHead'), `🧪 시뮬레이션 · 실제 보폭 <b>${sim.stride.toFixed(2)}m</b> (앱 ${stride().toFixed(2)}m) · 점과 실제 차이 <b>${fmtDist(err)}</b>`);
+  setHtml(bar.querySelector('.simHead'), `🧪 시뮬레이션 · 보폭 실제 ${sim.stride.toFixed(2)}m / 앱 ${stride().toFixed(2)}m · 점 차이 ${fmtDist(err)}`);
   const bannerOff = $('banner').hidden;
   let link = '';
-  if (sim.wait === 'early' && blk) link = ` <button class="linkBtn" data-act="simEarly" data-at="${blk.at}">갈림길 카드 열기</button>`;
-  else if (sim.wait === 'earlyLevel' && blk) link = ` <button class="linkBtn" data-act="levelEarly" data-at="${blk.at}">층 이동하는 곳에 왔어요</button>`;
-  else if ((sim.wait === 'card' || sim.wait === 'level') && bannerOff) link = ` <button class="linkBtn" data-act="simReopen">카드 다시 열기</button>`;
+  if (sim.wait === 'early' && blk) link = `<button class="simAct" data-act="simEarly" data-at="${blk.at}">갈림길 카드 열기</button>`;
+  else if (sim.wait === 'earlyLevel' && blk) link = `<button class="simAct" data-act="levelEarly" data-at="${blk.at}">층 이동 카드 열기</button>`;
+  else if ((sim.wait === 'card' || sim.wait === 'level') && bannerOff) link = `<button class="simAct" data-act="simReopen">카드 다시 열기</button>`;
+  bar.classList.toggle('todo', !!todo && sim.wait !== 'arrived');
   setHtml(bar.querySelector('.simMsg'), `${esc(msg)}${link}`);
   setHtml(bar.querySelector('.simBtns'), `<button data-act="simToggle">${sim.running ? '⏸ 멈춤' : '▶ 걷기'}</button>
       <button data-act="simSpeed">${sim.speed}배속</button>
