@@ -12,7 +12,7 @@ import * as G from './google.js';
 import { loadSettings, saveSettings, areaStore, lastArea } from './store.js';
 import { routeHistory } from './history.js';
 import { coverage, supersededBy, inBBox, approxBytes, fmtBytes } from './areas.js';
-import { koSearch, categorySearch, categoryOf, CATEGORIES, typeKo } from './kosearch.js';
+import { koSearch, categorySearch, categoryOf, CATEGORIES, guideFor, typeKo } from './kosearch.js';
 
 /* global L */
 const $ = (id) => document.getElementById(id);
@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '15 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '16 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -772,8 +772,25 @@ async function runSearch(q, purpose, cat = categoryOf(q)) {
   const near = S.pos || (() => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; })();
   S.searchPurpose = purpose;
   const title = cat ? `가까운 ${cat.label.replace(/^\S+\s/, '')}` : purpose === 'dest' ? `"${q}" 목적지 검색` : `"${q}" — 지금 이 근처인가요?`;
-  const body = openSheet(title, `${categoryChips()}<ul class="list" id="resOsm"></ul><div id="resGoogle"><p class="muted"><span class="spinner"></span>Google에서 찾는 중…</p></div>`);
-  const osm = !S.area ? [] : cat ? categorySearch(S.area, cat, near, 20) : koSearch(S.area, q, near, searchPois, 20);
+  const guide = cat ? null : guideFor(q);
+  const guideHtml = guide ? `<div class="guideBox"><b>🚆 ${esc(guide.title)}</b><br>${esc(guide.info)}</div>` : '';
+  const body = openSheet(guide ? `"${q}" 타는 곳` : title, `${guide ? '' : categoryChips()}${guideHtml}<ul class="list" id="resOsm"></ul><div id="resGoogle"><p class="muted"><span class="spinner"></span>Google에서 찾는 중…</p></div>`);
+  let osm;
+  if (!S.area) osm = [];
+  else if (cat) osm = categorySearch(S.area, cat, near, 20);
+  else if (guide) {
+    // 열차 이름 → 타는 곳 이름들로 찾아 합침 (승강장 번호 순, 그다음 개찰구·구역)
+    const seen = new Map();
+    guide.terms.forEach((t, ti) => {
+      // 거리 감점 없이 이름만으로 고르고(반쯤 맞는 '1번 승강장' 같은 것은 버림), 거리는 따로 잼
+      for (const r of koSearch(S.area, t, null, searchPois, 10)) {
+        if (r.score < 45 || seen.has(r.poi.id)) continue;
+        const dist = near ? Math.hypot((near.lat - r.poi.lat) * 111320, (near.lng - r.poi.lng) * 91000) : 0;
+        seen.set(r.poi.id, { ...r, dist, how: 'guide', rank: ti });
+      }
+    });
+    osm = [...seen.values()].sort((a, b) => a.rank - b.rank || a.dist - b.dist).slice(0, 20);
+  } else osm = koSearch(S.area, q, near, searchPois, 20);
   const howWord = { dict: '한국어 이름으로 찾음', sound: '비슷한 소리로 찾음' };
   body.querySelector('#resOsm').innerHTML = osm.length
     ? osm.map(({ poi, dist, how }) => resultItem({
@@ -781,10 +798,12 @@ async function runSearch(q, purpose, cat = categoryOf(q)) {
       badge: '층 지도', act: purpose, id: poi.id, src: 'osm',
     })).join('')
     : `<li class="muted">${!S.area ? '받아 둔 지도 데이터가 없어요 (메뉴 → 이 지역 지도 받기).'
+      : guide ? '받아 둔 지도에서 이 승강장·개찰구를 찾지 못했어요. 승강장 번호는 12월 17일 16판부터 받은 지도에 들어가요 (☰ → 지금 화면 받기 → 그래도 새로 받기). 오사카역 서쪽, 그랑그린 오사카 아래쪽이에요.'
       : cat ? `받아 둔 지도에 ${esc(cat.label.replace(/^\S+\s/, ''))} 정보가 없어요. 화장실·코인로커는 12월 17일 이후 받은 지도부터 나와요 (☰ → 지금 화면 받기 → 그래도 새로 받기).`
       : '받아 둔 지도 데이터에서는 못 찾았어요. 일본어나 영어 이름으로도 쳐 보세요.'}</li>`;
   const gbox = body.querySelector('#resGoogle');
   if (cat) q = `${cat.words[cat.words.length - 1]}`; // Google에는 영어 종류 이름으로
+  if (guide) q = guide.google; // 열차 이름 대신 타는 곳 이름으로
   if (!S.settings.googleKey) { gbox.innerHTML = '<p class="muted">Google 장소 검색을 쓰려면 메뉴 → 설정에서 Google API 키를 넣어 주세요.</p>'; return; }
   try {
     const list = await G.searchPlaces(S.settings.googleKey, q, near);

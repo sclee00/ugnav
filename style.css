@@ -159,3 +159,6 @@ body.nav #banner { top: calc(66px + var(--safe-t)); }
 .stepper .btn { padding: 0 9px; flex-shrink: 0; }
 .form .stepper input[type=number] { flex: 1; min-width: 0; text-align: center; font-size: 18px; font-weight: 600; }
 #stSteps { color: var(--blue); cursor: pointer; }
+
+/* 열차 타는 곳 안내 */
+.guideBox { background: #e8f0fe; border-radius: 10px; padding: 10px 12px; font-size: 14px; line-height: 1.45; margin: 4px 0 8px; }

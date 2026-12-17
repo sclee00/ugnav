@@ -293,6 +293,25 @@ export function buildArea(json, bbox) {
   // 관심 지점(POI)
   for (const el of json.elements || []) {
     const t = el.tags || {};
+    // 승강장(플랫폼): 번호가 있으면 '21번 승강장'처럼 찾을 수 있게 가운데 지점을 장소로 남김
+    if (el.type === 'way' && el.geometry && (t.railway === 'platform' || t.public_transport === 'platform')) {
+      const refs = String(t.ref || t.local_ref || '').split(/[;,/]/).map((x) => x.trim()).filter(Boolean);
+      if (!refs.length && !t.name) continue;
+      const mid = el.geometry[Math.floor(el.geometry.length / 2)];
+      const { levels: plv, guessed: pg } = levelsFromTags(t);
+      for (const r of refs.length ? refs : ['']) {
+        const pkey = `way/${el.id}#${r}`;
+        if (seenPoi.has(pkey)) continue;
+        seenPoi.add(pkey);
+        pois.push({
+          id: pkey, lat: mid.lat, lng: mid.lon,
+          name: t.name || '', nameJa: t['name:ja'] || '', nameEn: t['name:en'] || (r ? `Platform ${r}` : ''),
+          nameKo: r ? `${r}번 승강장` : '', brand: '', ref: r, type: '승강장', levels: plv, levelGuessed: pg,
+        });
+        if (!pg) plv.forEach((l) => levelSet.add(l));
+      }
+      continue;
+    }
     // 이름 없는 장소는 버리되, 화장실·코인로커·ATM·엘리베이터·출입구처럼 종류만으로 쓸모 있는 것은 남김
     const useful = t.highway === 'elevator' || t.tourism === 'information' || UNNAMED_OK.has(`amenity:${t.amenity}`) || t.entrance === 'main' || t.railway === 'subway_entrance' || t.railway === 'train_station_entrance';
     if (!t.name && !t.ref && !t['name:ja'] && !t['name:en'] && !useful) continue;
@@ -404,7 +423,7 @@ const TYPE_KO = {
   'amenity:toilets': '화장실', 'amenity:locker': '코인로커', 'amenity:luggage_locker': '코인로커', 'amenity:left_luggage': '짐 보관소',
   'amenity:atm': 'ATM', 'amenity:bank': '은행', 'amenity:pharmacy': '약국', 'shop:chemist': '드럭스토어', 'amenity:cafe': '카페',
   'amenity:restaurant': '식당', 'amenity:fast_food': '패스트푸드', 'amenity:food_court': '푸드코트', 'shop:convenience': '편의점',
-  'tourism:information': '안내소', 'amenity:information': '안내소', '엘리베이터': '엘리베이터', '출입구': '출입구', '역 출입구': '역 출입구', '역': '역',
+  'tourism:information': '안내소', 'amenity:information': '안내소', '엘리베이터': '엘리베이터', '출입구': '출입구', '역 출입구': '역 출입구', '역': '역', '승강장': '승강장',
   'shop:department_store': '백화점', 'shop:mall': '쇼핑몰', 'shop:supermarket': '슈퍼마켓', 'shop:clothes': '옷 가게', 'shop:shoes': '신발 가게',
   'shop:bakery': '빵집', 'shop:cosmetics': '화장품', 'amenity:bar': '바', 'amenity:pub': '술집', 'tourism:hotel': '호텔',
   'amenity:vending_machine': '자판기', 'amenity:charging_station': '충전소',
@@ -418,6 +437,7 @@ export function typeKo(type) {
 }
 
 export function poiLabel(p) {
+  if (p.type === '승강장') return [p.name || p.nameJa, p.ref ? `${p.ref}번 승강장` : '승강장'].filter(Boolean).join(' ');
   const nm = p.name || p.nameJa || p.nameEn || p.nameKo || p.brand || '';
   const ref = p.ref ? ` (${p.ref})` : '';
   return (nm + ref).trim() || typeKo(p.type) || '이름 없음';
