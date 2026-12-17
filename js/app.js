@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '19 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '20 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -138,7 +138,13 @@ function showBanner(html) {
   b.innerHTML = html;
   b.hidden = false;
 }
-function hideBanner() { $('banner').hidden = true; }
+function hideBanner() { $('banner').hidden = true; if (S.sim) simRender(); }
+// 내용이 바뀔 때만 다시 그림: 아이폰은 손가락을 대는 사이 버튼이 새로 그려지면 누른 게 사라짐
+function setHtml(el, html) {
+  if (!el || el._h === html) return;
+  el.innerHTML = html;
+  el._h = html;
+}
 
 // iPhone Safari는 user-scalable=no를 무시해서 화면 전체가 확대될 수 있음 → 막고, 확대돼 있으면 되돌림
 for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
@@ -477,7 +483,7 @@ function updatePanel() {
     document.body.classList.toggle('nav', nav);
     if (S.area) setTimeout(drawFloor, 0); // 이름표 줄이기·늘리기
   }
-  $('btnPhoto').querySelector('span').innerHTML = nav ? '간판으로<br>다시 맞추기' : '간판으로<br>위치 잡기';
+  setHtml($('btnPhoto').querySelector('span'), nav ? '간판으로<br>다시 맞추기' : '간판으로<br>위치 잡기');
   renderLegend();
   $('stPos').textContent = S.pos ? `📍 ${S.posSource || '위치 잡힘'}` : '위치 미정 — 간판을 찍거나 지도에서 찍어 주세요';
   const other = S.pos && S.posLevel !== S.level;
@@ -493,7 +499,7 @@ function updatePanel() {
   $('btnDest').disabled = !S.dest;
   const tb = $('btnTrack');
   tb.classList.toggle('on', S.tracking);
-  tb.querySelector('span').innerHTML = S.tracking ? '걸음 추적<br>멈추기' : '걸음 추적<br>시작';
+  setHtml(tb.querySelector('span'), S.tracking ? '걸음 추적<br>멈추기' : '걸음 추적<br>시작');
 
   const box = $('instruction');
   if (S.route) {
@@ -1344,17 +1350,22 @@ function simRender() {
     arrived: '가상의 사람이 목적지에 왔어요',
   }[sim.wait] || (blk ? `다음 ${blk.kind === 'level' ? '층 이동' : '갈림길'}까지 실제로 ${fmtDist(Math.max(0, blk.at - sim.p))}` : `도착까지 실제로 ${fmtDist(Math.max(0, S.route.total - sim.p))}`);
   bar.hidden = false;
-  bar.innerHTML = `<div class="simHead">🧪 시뮬레이션 · 실제 보폭 <b>${sim.stride.toFixed(2)}m</b> (앱 ${stride().toFixed(2)}m) · 점과 실제 차이 <b>${fmtDist(err)}</b></div>
-    <div class="simMsg">${esc(msg)}${sim.wait === 'early' && blk ? ` <button class="linkBtn" data-act="simEarly" data-at="${blk.at}">갈림길 카드 열기</button>` : ''}${sim.wait === 'earlyLevel' && blk ? ` <button class="linkBtn" data-act="levelEarly" data-at="${blk.at}">층 이동하는 곳에 왔어요</button>` : ''}</div>
-    <div class="simBtns">
-      <button data-act="simToggle">${sim.running ? '⏸ 멈춤' : '▶ 걷기'}</button>
+  if (!bar.querySelector('.simHead')) { bar.innerHTML = '<div class="simHead"></div><div class="simMsg"></div><div class="simBtns"></div>'; bar._h = null; }
+  setHtml(bar.querySelector('.simHead'), `🧪 시뮬레이션 · 실제 보폭 <b>${sim.stride.toFixed(2)}m</b> (앱 ${stride().toFixed(2)}m) · 점과 실제 차이 <b>${fmtDist(err)}</b>`);
+  const bannerOff = $('banner').hidden;
+  let link = '';
+  if (sim.wait === 'early' && blk) link = ` <button class="linkBtn" data-act="simEarly" data-at="${blk.at}">갈림길 카드 열기</button>`;
+  else if (sim.wait === 'earlyLevel' && blk) link = ` <button class="linkBtn" data-act="levelEarly" data-at="${blk.at}">층 이동하는 곳에 왔어요</button>`;
+  else if ((sim.wait === 'card' || sim.wait === 'level') && bannerOff) link = ` <button class="linkBtn" data-act="simReopen">카드 다시 열기</button>`;
+  setHtml(bar.querySelector('.simMsg'), `${esc(msg)}${link}`);
+  setHtml(bar.querySelector('.simBtns'), `<button data-act="simToggle">${sim.running ? '⏸ 멈춤' : '▶ 걷기'}</button>
       <button data-act="simSpeed">${sim.speed}배속</button>
       <button data-act="simStep10">+10걸음</button>
       <button data-act="simStride" data-d="-0.02">보폭−</button>
       <button data-act="simStride" data-d="0.02">보폭+</button>
-      <button data-act="simStart">끝</button>
-    </div>`;
+      <button data-act="simStart">끝</button>`);
 }
+actions.simReopen = () => { $('instruction').click(); if (S.sim) simRender(); };
 actions.simToggle = () => {
   if (!S.sim) return;
   S.sim.running = !S.sim.running;
