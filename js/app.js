@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '21 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '22 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -427,14 +427,28 @@ function drawRoute() {
     if (near) near.labels.push(label);
     else marks.push({ p: st.point, labels: [label] });
   }
-  // 갈림길 카드에 나온 간판들을 번호와 함께 지도에 표시
-  if (S.cp && (S.cp.level == null || S.cp.level === lv)) {
-    cpLandmarks(S.cp).forEach((lm, i) => {
+  // 앞으로 지날 갈림길마다 물어볼 간판을 경로 위에 미리 표시 (번호 = 갈림길 번호-간판 번호, 카드와 같음)
+  // 지금 묻는 갈림길의 간판은 진하게, 나머지는 옅게
+  const drawnLm = new Set();
+  for (const [k, cp] of cpTurns(S.route).entries()) {
+    if (S.cpDone?.has(cp.at) || cp.at < S.progress - 1) continue;
+    if (cp.level != null && cp.level !== lv) continue;
+    const cur = S.cp && S.cp.at === cp.at;
+    if (cp.point) {
+      L.marker([cp.point.lat, cp.point.lng], {
+        interactive: false, zIndexOffset: cur ? 560 : 300,
+        icon: L.divIcon({ className: '', html: `<div class="turn-no${cur ? ' cur' : ''}">${k + 1}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] }),
+      }).addTo(routeLayer);
+    }
+    cpLandmarks(cp).forEach((lm, i) => {
       if (lm?.lat == null) return;
-      L.circleMarker([lm.lat, lm.lng], { radius: 5, color: '#e37400', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
+      const key = `${lm.lat.toFixed(6)},${lm.lng.toFixed(6)}`;
+      if (drawnLm.has(key) && !cur) return;
+      drawnLm.add(key);
+      L.circleMarker([lm.lat, lm.lng], { radius: cur ? 5 : 4, color: '#e37400', weight: 2, fillColor: '#fff', fillOpacity: 1, interactive: false, pane: 'routePane' }).addTo(routeLayer);
       L.marker([lm.lat, lm.lng], {
-        interactive: false, zIndexOffset: 500 - i,
-        icon: L.divIcon({ className: '', html: `<div class="cp-mark"><b>${i + 1}</b> ${esc(lm.label)}</div>`, iconSize: null, iconAnchor: [-6, 14] }),
+        interactive: false, zIndexOffset: (cur ? 500 : 200) - i,
+        icon: L.divIcon({ className: '', html: `<div class="cp-mark${cur ? '' : ' pre'}"><b>${k + 1}-${i + 1}</b> ${esc(lm.label)}</div>`, iconSize: null, iconAnchor: [-6, 14] }),
       }).addTo(routeLayer);
     });
   }
@@ -508,7 +522,8 @@ function updatePanel() {
     box.hidden = false;
     $('instrIcon').textContent = S.cp ? '👀' : nx.kind === 'level' ? (nx.toLevel > nx.level ? '⬆️' : '⬇️') : nx.kind === 'arrive' ? '🏁' : nx.kind === 'turn' ? (nx.dir > 0 ? '↱' : '↰') : '↑';
     if (S.cp) {
-      $('instrText').textContent = cpLandmarks(S.cp).length ? '갈림길 근처예요 · 보이는 간판을 골라 눌러 주세요' : '갈림길에 닿으면 눌러 주세요';
+      const soon = S.cp.at - S.progress > 3;
+      $('instrText').textContent = cpLandmarks(S.cp).length ? (soon ? '곧 갈림길 · 위 목록의 간판이 보이는지 봐 주세요' : '갈림길 근처예요 · 보이는 간판을 골라 눌러 주세요') : '갈림길에 닿으면 눌러 주세요';
       $('instrSub').textContent = `거기서 ${S.cp.text.replace(/^.*앞에서 /, '')} · 눌러서 확인`;
     } else {
       const rem = nx.remaining ?? 0;
@@ -1177,7 +1192,7 @@ function stepAlongRoute(st) {
       if (S.cpExtra === 25) showCheckpoint(S.cp, true);
     }
   } else {
-    const cp = r.steps.find((x) => x.kind === 'turn' && x.at > 12 && x.at < r.total - 8 && !S.cpDone?.has(x.at) && x.at - S.progress <= CP_AHEAD && x.at > before - 0.01);
+    const cp = r.steps.find((x) => x.kind === 'turn' && x.at > 12 && x.at < r.total - 8 && !S.cpDone?.has(x.at) && x.at - S.progress <= cpAhead() && x.at > before - 0.01 && !r.steps.some((y) => y.kind === 'level' && y.at >= before - 0.01 && y.at < x.at));
     if (cp) { S.cp = cp; S.cpExtra = 0; showCheckpoint(cp); }
   }
   // 층 이동 지점에 닿으면 멈추고 확인
@@ -1222,7 +1237,14 @@ actions.hideBanner = () => hideBanner();
 
 // ───────── 갈림길 확인 카드 ─────────
 // 걸음 수만으로는 오차가 쌓이므로, 꺾는 곳마다 눈에 보이는 표지로 위치를 한 번 눌러 맞춤
-const CP_AHEAD = 6; // m: 갈림길 이만큼 앞에서 물어봄
+// 걸음으로 잰 위치의 오차: 지난 확인 지점부터 걸은 거리의 15% + 5m (8~40m).
+// 점이 실제보다 늦을 수 있으니, 이만큼 앞에서 미리 간판이 보이는지 물어봄
+function stepErr() {
+  const f = S.lastFix;
+  const since = f && f.onRoute ? Math.max(0, S.progress - f.progress) : f?.pos && S.pos ? distance(f.pos, S.pos) : S.progress;
+  return Math.max(8, Math.min(40, Math.round(since * 0.15 + 5)));
+}
+function cpAhead() { return stepErr(); }
 // ───────── 방향 말하기 ─────────
 // d: 바라보는 쪽에서 가야 할 쪽까지 각도 (오른쪽이 +)
 function relWord(d) {
@@ -1245,6 +1267,11 @@ function routeBearAt(s, ahead = 12) {
 }
 
 // ───────── 갈림길 카드: 보이는 간판 고르기 ─────────
+// 확인 카드를 띄우는 갈림길들 (번호는 이 순서)
+function cpTurns(r) {
+  return r ? r.steps.filter((x) => x.kind === 'turn' && x.at > 12 && x.at < r.total - 8) : [];
+}
+function cpNo(cp) { return cpTurns(S.route).findIndex((x) => x.at === cp.at) + 1; }
 function cpLandmarks(cp) {
   return cp.lms?.length ? cp.lms : cp.lm ? [cp.lm] : [];
 }
@@ -1260,9 +1287,13 @@ function showCheckpoint(cp, longWait = false) {
     const items = lms.map((lm, i) => {
       const d = distance(cp.point, lm);
       const where = d < 4 ? '꺾는 곳 바로 옆' : inB != null ? `가는 방향 ${relWord(angleDiff(inB, bearing(cp.point, lm))).word} ${fmtDist(d)}` : `꺾는 곳에서 ${fmtDist(d)}`;
-      return `<button class="lmItem" data-act="cpSee" data-i="${i}"><span class="lmNum">${i + 1}</span><span class="lmTxt"><b>${esc(landmarkText(lm))}</b><small>${esc([lm.type, where].filter(Boolean).join(' · '))}</small></span></button>`;
+      return `<button class="lmItem" data-act="cpSee" data-i="${i}"><span class="lmNum">${cpNo(cp) || ''}-${i + 1}</span><span class="lmTxt"><b>${esc(landmarkText(lm))}</b><small>${esc([lm.type, where].filter(Boolean).join(' · '))}</small></span></button>`;
     }).join('');
-    showBanner(`${head}<b>갈림길 근처예요. 이 중 보이는 게 있으면 눌러 주세요</b><div class="bsub">그걸 기준으로 갈 방향을 알려 드려요 · 지도의 번호와 같아요 (거기서 ${esc(turn)})</div>
+    const rem = Math.max(0, cp.at - S.progress);
+    const title = rem > 3 && !longWait
+      ? `<b>곧 갈림길이에요. 이 중 보이는 게 있나요?</b><div class="bsub">걸음으로 잰 위치는 ±${stepErr()}m쯤 틀릴 수 있어서 미리 물어요 (점 기준 약 ${Math.max(1, Math.round(rem / stride()))}걸음 앞). 보이면 그 간판 근처, 꺾는 곳에 왔을 때 눌러 주세요 · 지도의 번호와 같아요 (거기서 ${esc(turn)})</div>`
+      : `<b>갈림길 근처예요. 이 중 보이는 게 있으면 눌러 주세요</b><div class="bsub">그걸 기준으로 갈 방향을 알려 드려요 · 지도의 번호와 같아요 (거기서 ${esc(turn)})</div>`;
+    showBanner(`${head}${title}
       <div class="lmList">${items}</div>
       <div class="row"><button data-act="cpNotYet">아직 안 보여요</button><button data-act="cpHere">갈림길만 보여요</button><button data-act="cpPhoto">다른 간판</button></div>`);
   }
@@ -1614,7 +1645,7 @@ $('instruction').onclick = () => {
       ${c.reasons.length ? `<div class="s">추정 이유: ${esc(c.reasons.join(', '))} (지도에 주황 점선)</div>` : '<div class="s">모든 구간이 층 정보가 있는 통로 데이터로 이어져요.</div>'}
       ${S.dest?.level == null ? '<div class="s">목적지 층은 추정이에요.</div>' : ''}
       ${S.pos && S.dest ? `<div class="s"><a href="${esc(G.googleDirectionsLink(S.pos, S.dest))}" target="_blank" rel="noopener">구글 길찾기로 비교하기</a> (지하 통로는 구글도 부정확할 수 있어요)</div>` : ''}</div>`;
-    openSheet('경로 안내', `${confHtml}<ul class="list">${S.route.steps.map((st, i) => `<li><div class="t">${esc(st.text)}</div><div class="s">약 ${Math.max(1, Math.round(st.at / stride()))}걸음째 (${fmtDist(st.at)}) · ${levelName(st.level)}${st.kind === 'turn' && !S.cpDone?.has(st.at) && st.at > S.progress - 1 && S.cp?.at !== st.at ? ` · <button class="linkBtn" data-act="cpEarly" data-i="${i}">이 갈림길에 왔어요</button>` : ''}${st.kind === 'level' && S.holdAt?.at !== st.at && st.at > S.progress + 1 ? ` · <button class="linkBtn" data-act="levelEarly" data-at="${st.at}">층 이동하는 곳에 왔어요</button>` : ''}</div></li>`).join('')}</ul>
+    openSheet('경로 안내', `${confHtml}<ul class="list">${S.route.steps.map((st, i) => `<li><div class="t">${esc(st.text)}</div><div class="s">약 ${Math.max(1, Math.round(st.at / stride()))}걸음째 (${fmtDist(st.at)}) · ${levelName(st.level)}${st.kind === 'turn' && cpNo(st) && cpLandmarks(st).length ? `<div class="s">👀 갈림길 ${cpNo(st)}에서 볼 간판: ${cpLandmarks(st).map((lm, j) => `${cpNo(st)}-${j + 1} ${esc(landmarkText(lm))}`).join(', ')}</div>` : ''}${st.kind === 'turn' && !S.cpDone?.has(st.at) && st.at > S.progress - 1 && S.cp?.at !== st.at ? ` · <button class="linkBtn" data-act="cpEarly" data-i="${i}">이 갈림길에 왔어요</button>` : ''}${st.kind === 'level' && S.holdAt?.at !== st.at && st.at > S.progress + 1 ? ` · <button class="linkBtn" data-act="levelEarly" data-at="${st.at}">층 이동하는 곳에 왔어요</button>` : ''}</div></li>`).join('')}</ul>
       <div class="btns"><button class="btn" data-act="reroute">지금 위치에서 다시 계산</button><button class="btn danger" data-act="clearRoute">안내 끝내기</button></div>`);
   } else {
     const g = nextStepGuide();

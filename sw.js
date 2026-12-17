@@ -1,5 +1,5 @@
 // 서비스 워커: 앱 파일과 본 지도 타일을 저장해 지하(인터넷 약함)에서도 열리게 함
-const VERSION = 'ugnav-v21';
+const VERSION = 'ugnav-v22';
 const SHELL = [
   './', './index.html', './style.css', './manifest.webmanifest',
   './vendor/leaflet.js', './vendor/leaflet.css',
