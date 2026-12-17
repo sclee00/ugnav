@@ -32,7 +32,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '13 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '14 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -751,9 +751,11 @@ $('searchForm').onsubmit = (e) => {
   if (q) runSearch(q, 'dest');
   else showHistory(); // 빈 검색 → 종류로 찾기 + 최근 경로
 };
-// 검색창을 누르면(비어 있을 때) 종류 버튼을 바로 보여 줌
+// 검색창을 새로 누르면 이전 글을 지우고 종류 버튼·최근 경로를 바로 보여 줌
 $('searchInput').addEventListener('focus', () => {
-  if (!$('searchInput').value.trim() && S.area && $('sheet').hidden) showHistory({ keepFocus: true });
+  const inp = $('searchInput');
+  if (inp.value) inp.value = '';
+  if (S.area && $('sheet').hidden) showHistory({ keepFocus: true });
 });
 
 function categoryChips() {
