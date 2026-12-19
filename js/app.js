@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '23 (12-17)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '24 (12-19)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -2007,7 +2007,7 @@ $('btnMenu').onclick = () => {
         <div class="btns"><button class="btn" data-act="ugReport">확인하기</button></div></li>
       <li><div class="t">지도 이동</div><div class="chips">${PLACES.map((p, i) => `<button class="chip" data-act="jump" data-i="${i}">${esc(p[0])}</button>`).join('')}</div></li>
       <li><div class="t">지상에서 GPS로 시작 (선택)</div><div class="s">밖에 있을 때만 쓸모 있어요. 지하에서는 간판 사진이나 지도 찍기를 쓰세요.</div>
-        <div class="btns"><button class="btn" data-act="gps">GPS로 한 번 위치 잡기</button></div></li>
+        <div class="btns"><button class="btn" data-act="gps">GPS로 위치 잡기 (◎ 버튼과 같음)</button></div></li>
       <li><div class="t">보폭 · 지금 ${stride().toFixed(2)}m (${strideSourceText()})</div><div class="s">걸음 수로 위치를 셀 때 쓰는 한 걸음 길이예요. 숫자로 직접 정하거나, GPS가 잘 잡히는 밖에서 100m 이상 걸어 배우게 할 수 있어요.${(S.settings.strideSamples || []).length ? ` GPS로 ${S.settings.strideSamples.length}번 학습했어요.` : ''}</div>
         <div class="btns"><button class="btn primary" data-act="strideSet">직접 정하기</button><button class="btn" data-act="strideCal">GPS로 맞추기 (지상)</button></div></li>
       <li><div class="t">🧪 시뮬레이션 (걷지 않고 시험)</div><div class="s">만든 경로를 가상으로 걸어 봐요. 갈림길 카드·간판 고르기·층 이동·보폭 계산을 집에서 시험할 수 있어요</div><div class="btns"><button class="btn" data-act="simStart">${S.sim ? '시뮬레이션 끝내기' : '시작'}</button></div></li>
@@ -2019,18 +2019,91 @@ actions.download = () => { closeSheet(); setTimeout(() => downloadArea(false), 5
 actions.downloadForce = () => { closeSheet(); setTimeout(() => downloadArea(true), 50); };
 actions.areas = () => showAreas();
 actions.jump = (d) => { const p = PLACES[Number(d.i)]; closeSheet(); map.setView([p[1], p[2]], 17); toast('지도를 옮겼어요. 메뉴 → "지금 화면 받기"로 이 지역 데이터를 받아 주세요', 4000); };
-actions.gps = () => {
+// ───────── GPS (지상에서만 쓸모 있음) ─────────
+function gpsErrText(e) {
+  if (!navigator.geolocation) return '이 기기·브라우저에서는 GPS를 쓸 수 없어요.';
+  if (e?.code === 1) return '위치 권한이 꺼져 있어요. 아이폰 설정 → 개인정보 보호 및 보안 → 위치 서비스를 켜고, 그 안의 "Safari 웹 사이트"를 "앱을 사용하는 동안"으로, "정확한 위치"를 켜 주세요. 그래도 안 되면 Safari 주소창 왼쪽 "가가" → 웹 사이트 설정 → 위치 → 허용으로 바꿔 주세요.';
+  if (e?.code === 3) return '시간 안에 GPS가 안 잡혔어요. 하늘이 보이는 곳에서 다시 해 보세요 (건물 안·지하에서는 잘 안 잡혀요).';
+  return 'GPS 위치를 찾지 못했어요. 하늘이 보이는 곳에서 다시 해 보세요 (건물 안·지하에서는 잘 안 잡혀요).';
+}
+// 20초까지 받아 보며 가장 정확한 값을 고름 (15m 안이면 바로 끝). 정확도 높은 모드가 안 되면 일반 모드로 한 번 더.
+let gpsJob = null;
+function getGpsFix(onProgress) {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) { reject({ code: 0 }); return; }
+    let best = null, done = false, wid = null, timer = null;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      if (wid != null) navigator.geolocation.clearWatch(wid);
+      clearTimeout(timer);
+      gpsJob = null;
+      fn(v);
+    };
+    gpsJob = { cancel: () => finish(reject, { code: -1 }) };
+    const low = () => navigator.geolocation.getCurrentPosition(
+      (p) => finish(resolve, p),
+      (e) => finish(reject, e),
+      { enableHighAccuracy: false, maximumAge: 120000, timeout: 10000 },
+    );
+    wid = navigator.geolocation.watchPosition(
+      (p) => {
+        if (!best || p.coords.accuracy < best.coords.accuracy) best = p;
+        onProgress?.(best);
+        if (best.coords.accuracy <= 15) finish(resolve, best);
+      },
+      (e) => {
+        if (e.code === 1) { finish(reject, e); return; }
+        if (best) { finish(resolve, best); return; }
+        if (wid != null) { navigator.geolocation.clearWatch(wid); wid = null; }
+        clearTimeout(timer);
+        low();
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
+    );
+    timer = setTimeout(() => {
+      if (best) finish(resolve, best);
+      else { if (wid != null) { navigator.geolocation.clearWatch(wid); wid = null; } low(); }
+    }, 20000);
+  });
+}
+actions.gpsCancel = () => { gpsJob?.cancel(); hideBanner(); };
+actions.gps = async () => {
   closeSheet();
-  if (!navigator.geolocation) { toast('이 기기에서는 GPS를 쓸 수 없어요'); return; }
-  toast('GPS 위치를 찾는 중…');
-  navigator.geolocation.getCurrentPosition(
-    (p) => {
-      setPosition({ lat: p.coords.latitude, lng: p.coords.longitude }, 0, `GPS (±${Math.round(p.coords.accuracy)}m)`);
-    },
-    (e) => toast(`GPS 실패: ${e.message}`),
-    { enableHighAccuracy: true, timeout: 15000 },
-  );
+  if (!navigator.geolocation) { toast(gpsErrText(), 5000); return; }
+  if (gpsJob) return;
+  showBanner(`<b>📡 GPS 위치를 찾는 중…</b><div class="bsub" id="gpsMsg">하늘이 보이는 곳이면 몇 초면 돼요 (최대 20초)</div><div class="row"><button data-act="gpsCancel">취소</button></div>`);
+  let p;
+  try {
+    p = await getGpsFix((b) => { const m = $('gpsMsg'); if (m) m.textContent = `지금 오차 ±${Math.round(b.coords.accuracy)}m · 더 정확해지길 기다리는 중`; });
+  } catch (e) {
+    if (e?.code === -1) return;
+    showBanner(`<b>GPS가 안 잡혔어요</b><div class="bsub">${esc(gpsErrText(e))}</div><div class="row"><button class="primary" data-act="gps">다시 해 보기</button><button data-act="bannerClose">닫기</button></div>`);
+    return;
+  }
+  const q = { lat: p.coords.latitude, lng: p.coords.longitude };
+  const acc = Math.round(p.coords.accuracy);
+  S.gpsPending = { ...q, acc };
+  if (acc > 60) {
+    showBanner(`<b>GPS 오차가 커요 (±${acc}m)</b><div class="bsub">건물 안이나 지하일 수 있어요. 이 위치를 1F로 쓸까요?</div><div class="row"><button class="primary" data-act="gpsUse">이 위치로</button><button data-act="gps">다시 찾기</button><button data-act="bannerClose">취소</button></div>`);
+    map.setView([q.lat, q.lng], Math.max(map.getZoom(), 17));
+    return;
+  }
+  actions.gpsUse();
 };
+actions.gpsUse = () => {
+  const g = S.gpsPending;
+  hideBanner();
+  if (!g) return;
+  S.gpsPending = null;
+  setPosition({ lat: g.lat, lng: g.lng }, 0, `GPS (±${g.acc}m)`);
+  const covered = (S.area && inBBox(S.area.bbox, g)) || (S.areaMetas || []).some((a) => inBBox(a.bbox, g));
+  if (!covered) {
+    showBanner(`<b>📍 GPS로 위치를 잡았어요 (±${g.acc}m, 1F)</b><div class="bsub">여기는 받아 둔 지도 밖이에요. 이 주변 지도를 받으면 길찾기를 할 수 있어요.</div><div class="row"><button class="primary" data-act="gpsDownload">이 화면 지도 받기</button><button data-act="bannerClose">닫기</button></div>`);
+  } else toast(`📍 GPS로 위치를 잡았어요 (±${g.acc}m, 1F)`, 3500);
+};
+actions.bannerClose = () => hideBanner();
+actions.gpsDownload = () => { hideBanner(); actions.download(); };
 // ───────── 보폭 직접 정하기 ─────────
 function strideSourceText() {
   const s = S.settings;
@@ -2144,7 +2217,7 @@ actions.strideCalStart = async () => {
       cal.addFix({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: p.timestamp || Date.now() }, st.stepCount);
       renderCal();
     },
-    (e) => { if (strideCal === st) { st.error = e.message || 'GPS 오류'; renderCal(); } },
+    (e) => { if (strideCal === st) { st.error = gpsErrText(e); renderCal(); } },
     { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 },
   );
   try { st.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 지원 안 함 */ }
@@ -2159,7 +2232,7 @@ const renderCal = throttle(() => {
   const c = st.cal;
   const s = c.stride;
   let msg;
-  if (st.error && !st.gotFix) msg = `GPS를 쓸 수 없어요: ${esc(st.error)}. Safari 설정에서 위치 접근을 허용해 주세요.`;
+  if (st.error && !st.gotFix) msg = `GPS를 쓸 수 없어요. ${esc(st.error)}`;
   else if (!st.gotFix) msg = '<span class="spinner"></span>GPS 신호를 기다리는 중…';
   else if (st.acc > c.maxAcc) msg = `GPS 오차가 커서(±${Math.round(st.acc)}m) 지금 구간은 빼고 있어요. 탁 트인 곳으로 가 주세요.`;
   else if (c.ready) msg = '✅ 저장할 수 있어요. 더 걸으면 더 정확해져요.';
@@ -2288,9 +2361,15 @@ $('btnSurface').onclick = () => {
   drawFloor();
   toast(S.settings.showSurface ? '지상 지도를 함께 보여 줘요' : '지하 지도만 보여 줘요');
 };
+// ◎: 위치가 없거나 지상(1F 이상)이면 GPS로 찾고, 지하에 있으면 GPS가 안 되니 지금 위치로 지도만 옮김
 $('btnCenter').onclick = () => {
-  if (S.pos) { S.level = S.posLevel; map.setView([S.pos.lat, S.pos.lng], Math.max(map.getZoom(), 18)); redrawAll(); }
-  else toast('아직 위치가 없어요');
+  if (S.pos && (S.posLevel < 0 || S.sim || S.tracking)) {
+    S.level = S.posLevel; map.setView([S.pos.lat, S.pos.lng], Math.max(map.getZoom(), 18)); redrawAll();
+    if (S.posLevel < 0) toast('지하에서는 GPS가 안 잡혀서 지금 위치로 옮겼어요. 위치는 📷 간판이나 📍 지도로 다시 잡아요', 3500);
+    return;
+  }
+  if (S.pos) { S.level = S.posLevel; map.setView([S.pos.lat, S.pos.lng], Math.max(map.getZoom(), 18)); }
+  actions.gps();
 };
 
 // ───────── 기타 ─────────
