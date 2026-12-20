@@ -70,19 +70,27 @@ export class HeadingTracker {
   constructor({ onChange } = {}) {
     this.onChange = onChange;
     this.rel = null; // 자이로 상대 방향
-    this.compass = null; // 자기 나침반 방향
+    this.compass = null; // 자기 나침반 방향 (자북 기준)
     this.compassAcc = null;
+    this.declination = 0; // 편각: 진북 = 자북 + 편각 (서울·오사카 약 -8~-9°)
+    this.bias = 0; // GPS·경로로 알아낸 나침반의 치우침 (들고 있는 각도·근처 철골 등)
     this.offset = null; // 절대 = 상대 + offset
     this.calibratedBy = null;
+    this.source = null; // 지금 방향을 무엇으로 맞추고 있는지
     this.interference = 0; // 0~1, 클수록 나침반 신뢰도 낮음
     this._lastPair = null;
+    this._lastT = null;
     this._h = (e) => this.handle(e);
   }
   start() {
     window.addEventListener('deviceorientation', this._h);
   }
-  stop() { window.removeEventListener('deviceorientation', this._h); }
-  handle(e) {
+  stop() { window.removeEventListener('deviceorientation', this._h); this._lastT = null; }
+  /** 진북 기준 나침반 값 (편각 + 치우침 반영) */
+  get compassTrue() {
+    return this.compass == null ? null : normDeg(this.compass + this.declination + this.bias);
+  }
+  handle(e, now = (typeof performance !== 'undefined' ? performance.now() : Date.now())) {
     if (e.alpha != null) this.rel = relHeading(e.alpha, e.beta, e.gamma);
     if (e.webkitCompassHeading != null && e.webkitCompassHeading >= 0) {
       this.compass = e.webkitCompassHeading;
@@ -91,52 +99,91 @@ export class HeadingTracker {
       // 안드로이드 등: absolute=true 면 alpha 가 자기 북 기준
       this.compass = normDeg(360 - e.alpha);
     }
-    this.checkInterference();
-    // 기준이 없으면 처음 한 번은 나침반으로 대충 잡음
-    if (this.offset == null && this.rel != null && this.compass != null) {
-      this.offset = normDeg(this.compass - this.rel);
-      this.calibratedBy = '나침반(처음 값)';
+    this.checkInterference(now);
+    const dt = this._lastT == null ? 0 : Math.min(1, Math.max(0, (now - this._lastT) / 1000));
+    this._lastT = now;
+    if (this.rel != null && this.compass != null) {
+      const target = normDeg(this.compassTrue - this.rel);
+      if (this.offset == null) {
+        // 처음 한 번은 나침반으로 잡음
+        this.offset = target;
+        this.calibratedBy = '나침반(처음 값)';
+        this.source = 'compass';
+      } else {
+        // 상보 필터: 자이로로 부드럽게 따라가되, 나침반이 믿을 만하면 몇 초에 걸쳐 나침반 쪽으로 끌어당김
+        // (예전에는 처음 값만 쓰고 끝까지 자이로만 믿어서, 처음 값이 틀리거나 자이로가 흘러가면 계속 틀렸음)
+        let tau = this.compassTau();
+        // 자이로는 천천히 흘러갈 뿐이라, 갑자기 30° 넘게 어긋나면 나침반 쪽 간섭일 가능성이 큼 → 아주 천천히만 따라감
+        if (tau && Math.abs(angleDiff(this.offset, target)) > 30) tau *= 6;
+        if (tau && dt > 0) {
+          const k = 1 - Math.exp(-dt / tau);
+          this.offset = normDeg(this.offset + angleDiff(this.offset, target) * k);
+          if (this.source !== 'gps' || this._gpsAt == null || now - this._gpsAt > 30000) this.source = 'compass';
+        } else if (this.source === 'compass') this.source = 'gyro';
+      }
     }
     this.onChange?.(this.heading);
   }
+  /** 나침반을 얼마나 빨리 따라갈지(초). 못 믿을 때는 null = 자이로만 */
+  compassTau() {
+    if (this.compass == null) return null;
+    const acc = this.compassAcc;
+    if (acc != null && (acc < 0 || acc > 30)) return null; // 아이폰이 '정확도 모름·나쁨'이라고 함
+    if (this.interference >= 0.5) return null; // 자이로와 나침반이 따로 놂 → 철골·전선 간섭
+    let tau = acc != null && acc <= 10 ? 2 : acc != null && acc <= 20 ? 4 : 8;
+    if (this.interference >= 0.25) tau *= 4;
+    return tau;
+  }
   /** 자이로 변화량과 나침반 변화량이 어긋나면 간섭으로 봄 */
-  checkInterference() {
+  checkInterference(now = (typeof performance !== 'undefined' ? performance.now() : Date.now())) {
     if (this.rel == null || this.compass == null) return;
-    const now = performance.now();
     if (!this._lastPair) { this._lastPair = { t: now, rel: this.rel, c: this.compass }; return; }
     if (now - this._lastPair.t < 1000) return;
     const dRel = angleDiff(this._lastPair.rel, this.rel);
     const dC = angleDiff(this._lastPair.c, this.compass);
     const mismatch = Math.abs(angleDiff(dRel, dC));
     const bad = mismatch > 12 ? 1 : mismatch > 6 ? 0.5 : 0;
-    this.interference = this.interference * 0.8 + bad * 0.2;
+    this.interference = this.interference * 0.65 + bad * 0.35;
     this._lastPair = { t: now, rel: this.rel, c: this.compass };
   }
   get heading() {
-    if (this.rel == null || this.offset == null) return this.compass;
+    if (this.rel == null || this.offset == null) return this.compassTrue;
     return normDeg(this.rel + this.offset);
   }
-  /** 지금 휴대폰이 향한 방향이 trueBearing 이라고 알려 줌 */
+  /** 지금 휴대폰이 향한 방향이 trueBearing 이라고 알려 줌 (나침반 치우침도 함께 고쳐서 필터가 되돌리지 않게) */
   calibrate(trueBearing, by) {
     if (this.rel == null) return false;
     this.offset = normDeg(trueBearing - this.rel);
+    if (this.compass != null) this.bias = angleDiff(normDeg(this.compass + this.declination), trueBearing);
     this.calibratedBy = by;
     return true;
   }
   /** 경로 방향 등으로 조금씩 보정 */
   nudge(trueBearing, weight = 0.1) {
     if (this.rel == null || this.offset == null) return;
-    const target = normDeg(trueBearing - this.rel);
-    this.offset = normDeg(this.offset + angleDiff(this.offset, target) * weight);
+    const d = angleDiff(this.heading, trueBearing) * weight;
+    this.offset = normDeg(this.offset + d);
+    this.bias = clampDeg(this.bias + d, 45);
+  }
+  /** GPS로 잰 걸은 방향과 비교해 틀어진 만큼(delta°) 바로잡음 */
+  correctBy(delta, by = 'GPS') {
+    if (this.offset == null) return;
+    this.offset = normDeg(this.offset + delta);
+    this.bias = clampDeg(this.bias + delta, 45);
+    this.calibratedBy = by;
+    this.source = 'gps';
+    this._gpsAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   }
   calibrateFromCompass() {
     if (this.compass == null) return false;
-    return this.calibrate(this.compass, '나침반');
+    this.bias = 0;
+    return this.calibrate(normDeg(this.compass + this.declination), '나침반');
   }
   get compassReliable() {
     return this.compass != null && this.interference < 0.35 && (this.compassAcc == null || (this.compassAcc >= 0 && this.compassAcc <= 25));
   }
 }
+function clampDeg(v, lim) { return Math.max(-lim, Math.min(lim, v)); }
 
 /** iOS 13+ 센서 권한 요청 (반드시 버튼 클릭 안에서 호출) */
 export async function requestSensorPermission() {

@@ -240,5 +240,36 @@ ok(distance(start, bakery) > 0, 'geo');
   const tj = await fetchAreaTiled(big, { fetchTile });
   ok(tj.elements.length === 4, `빽빽한 곳은 칸을 쪼개 받음 (${tj.elements.length}칸)`);
 }
+// 편각 (WMM2025): 서울·오사카는 서쪽으로 8~9°
+{
+  const { magDeclination } = await import('../js/magdec.js');
+  const seoul = magDeclination(37.51, 127.06, 2026.97), osaka = magDeclination(34.70, 135.50, 2026.97), ny = magDeclination(40.71, -74.0, 2025.0), london = magDeclination(51.5, -0.12, 2025.0);
+  ok(seoul < -8.5 && seoul > -9.5 && osaka < -7.6 && osaka > -8.6 && ny < -12 && ny > -13.2 && london > 0.4 && london < 1.5, `편각: 서울 ${seoul.toFixed(1)}°, 오사카 ${osaka.toFixed(1)}°, 뉴욕 ${ny.toFixed(1)}°, 런던 ${london.toFixed(1)}°`);
+}
+// 방향: 나침반이 믿을 만하면 따라가고, 간섭이면 자이로만, 보정은 필터가 되돌리지 않음
+{
+  const { HeadingTracker } = await import('../js/pdr.js');
+  const { angleDiff } = await import('../js/geo.js');
+  globalThis.window ??= { addEventListener() {}, removeEventListener() {} };
+  const h = new HeadingTracker();
+  h.declination = -9;
+  let t = 0;
+  const ev = (alpha, comp, acc = 5) => { t += 50; h.handle({ alpha, beta: 0, gamma: 0, webkitCompassHeading: comp, webkitCompassAccuracy: acc }, t); };
+  ev(0, 100);
+  ok(Math.abs(angleDiff(h.heading, 91)) < 0.5, `처음엔 나침반 + 편각 (${h.heading.toFixed(1)}° = 100 - 9)`);
+  // 자이로가 10° 흘러감(실제로는 안 돌았음) → 나침반 쪽으로 되돌아와야 함
+  for (let i = 0; i < 200; i++) ev(10, 100);
+  ok(Math.abs(angleDiff(h.heading, 91)) < 1, `자이로가 흘러가도 몇 초 안에 나침반 쪽으로 (${h.heading.toFixed(1)}°)`);
+  // 간섭: 자이로는 그대로인데 나침반만 크게 흔들림 → 따라가지 않음
+  const h2 = new HeadingTracker(); h2.declination = 0; t = 0;
+  const ev2 = (alpha, comp) => { t += 100; h2.handle({ alpha, beta: 0, gamma: 0, webkitCompassHeading: comp, webkitCompassAccuracy: 10 }, t); };
+  ev2(0, 50);
+  for (let i = 0; i < 100; i++) ev2(0, 50 + i * 1.5); // 철골 옆을 지나며 나침반만 150° 돌아감
+  ok(h2.interference >= 0.5 && Math.abs(angleDiff(h2.heading, 50)) < 12, `간섭 땐 자이로만 믿음 (간섭 ${h2.interference.toFixed(2)}, ${h2.heading.toFixed(1)}°)`);
+  // 지도·GPS로 맞춘 값은 필터가 되돌리지 않음
+  h.calibrate(120, '시험');
+  for (let i = 0; i < 200; i++) ev(10, 100);
+  ok(Math.abs(angleDiff(h.heading, 120)) < 1, `맞춘 방향 유지 (${h.heading.toFixed(1)}°, 치우침 ${h.bias.toFixed(1)}°)`);
+}
 console.log(fails ? `\n실패 ${fails}개` : '\n모두 통과');
 process.exit(fails ? 1 : 0);

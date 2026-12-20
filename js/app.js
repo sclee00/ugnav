@@ -6,6 +6,7 @@ import { findRoute, pointAt, projectOnRoute, nextInstruction, summarize, nearest
 import { undergroundReport, describeUnderground } from './underground.js';
 import { StepDetector, HeadingTracker, requestSensorPermission, strideFromHeight } from './pdr.js';
 import { StrideCalibrator, averageStride } from './stridecal.js';
+import { magDeclination, yearNow } from './magdec.js';
 import { fileToJpegBase64, locateFromPhoto } from './vision.js';
 import { locateBySigns } from './signfix.js';
 import * as G from './google.js';
@@ -33,14 +34,14 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '27 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '28 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
 let baseLayer = null;
 // 층 지도와 경로를 따로 그리는 판(pane): 확대·축소 때 층 지도를 다시 그려도 경로를 덮지 않게
 // (캔버스 하나에 그리면 나중에 그린 층 지도가 경로 위로 올라와 경로가 사라져 보임)
-for (const [name, z] of [['floorPane', 350], ['routePane', 380]]) {
+for (const [name, z] of [['floorPane', 350], ['routePane', 380], ['trailPane', 390]]) {
   const pane = map.createPane(name);
   pane.style.zIndex = String(z);
   pane.style.pointerEvents = 'none';
@@ -48,9 +49,179 @@ for (const [name, z] of [['floorPane', 350], ['routePane', 380]]) {
 const floorLayer = L.layerGroup().addTo(map);
 const poiLayer = L.layerGroup().addTo(map);
 const routeLayer = L.layerGroup().addTo(map);
+const trailLayer = L.layerGroup().addTo(map);
 const markLayer = L.layerGroup().addTo(map);
 let meMarker = null;
 let destMarker = null;
+
+// ───────── 걸어온 길 (트레일) ─────────
+// app: 앱이 잡은 내 위치의 자취(걸음 수 + 경로·간판으로 맞춘 것)
+// pdr: 걸음 수 + 방위계(나침반·자이로)만으로 이어 그린 길 (경로에 붙이지 않음, 간판·지도로 위치를 잡으면 거기서 다시 시작)
+// gps: GPS 자취 (오차 30m 이하만, 밖에서만 잡힘)
+const TRAIL_MAX = 4000;
+const TRAIL_KEY = 'ugnav.trail';
+const TRAIL_STYLE = {
+  app: { color: '#00897b', weight: 4, opacity: 0.85, name: '걸어온 길 (앱 위치)' },
+  pdr: { color: '#6d4c41', weight: 3, opacity: 0.95, dashArray: '6 6', name: '걸음+방위계' },
+  gps: { color: '#d81b60', weight: 3, opacity: 0.9, name: 'GPS' },
+};
+S.trail = (() => {
+  try { const t = JSON.parse(localStorage.getItem(TRAIL_KEY) || 'null'); if (t && t.app && t.pdr && t.gps) return t; } catch { /* 무시 */ }
+  return { app: [], pdr: [], gps: [] };
+})();
+S.pdrPos = null;
+let trailLines = null, trailSaveTimer = null;
+function trailSave() {
+  clearTimeout(trailSaveTimer);
+  trailSaveTimer = setTimeout(() => { try { localStorage.setItem(TRAIL_KEY, JSON.stringify(S.trail)); } catch { /* 공간 부족 */ } }, 1500);
+}
+// brk: 앞 점과 잇지 않음 (위치를 새로 잡아 건너뛴 곳)
+function trailAdd(kind, p, level, brk = false) {
+  const arr = S.trail[kind];
+  const last = arr[arr.length - 1];
+  if (last && !brk && last.lv === level && distance(last, p) < 0.3) return;
+  if (last && !brk && (last.lv !== level || distance(last, p) > 50)) brk = true; // 한 번에 50m 넘게 뛰면 잇지 않음
+  arr.push({ lat: +p.lat.toFixed(7), lng: +p.lng.toFixed(7), lv: level ?? 0, t: Date.now(), ...(brk ? { b: 1 } : {}), ...(p.acc != null ? { acc: Math.round(p.acc) } : {}) });
+  if (arr.length > TRAIL_MAX) arr.splice(0, arr.length - TRAIL_MAX);
+  trailSave();
+}
+function trailLen(arr) {
+  let d = 0;
+  for (let i = 1; i < arr.length; i++) if (!arr[i].b && arr[i].lv === arr[i - 1].lv) d += distance(arr[i - 1], arr[i]);
+  return d;
+}
+// 층마다 끊어 이은 선들 (보는 층만, GPS는 층 없이 모두)
+function trailSegs(arr, lv, anyLevel) {
+  const segs = [];
+  let cur = null;
+  for (const q of arr) {
+    if (!anyLevel && q.lv !== lv) { cur = null; continue; }
+    if (!cur || q.b) { cur = []; segs.push(cur); }
+    cur.push([q.lat, q.lng]);
+  }
+  return segs.filter((x) => x.length > 1);
+}
+function drawTrail() {
+  if (!S.settings.showTrail) { trailLayer.clearLayers(); trailLines = null; return; }
+  if (!trailLines) {
+    trailLayer.clearLayers();
+    trailLines = {};
+    for (const k of ['gps', 'pdr', 'app']) {
+      const st = TRAIL_STYLE[k];
+      trailLines[k] = L.polyline([], { color: st.color, weight: st.weight, opacity: st.opacity, dashArray: st.dashArray, lineCap: 'round', lineJoin: 'round', interactive: false, pane: 'trailPane' }).addTo(trailLayer);
+    }
+  }
+  trailLines.app.setLatLngs(trailSegs(S.trail.app, S.level));
+  trailLines.pdr.setLatLngs(trailSegs(S.trail.pdr, S.level));
+  trailLines.gps.setLatLngs(trailSegs(S.trail.gps, S.level, S.level >= 0));
+}
+// 위치를 새로 잡을 때(간판·지도·GPS·경로 확인): 앱 자취는 건너뛰어 잇고, 걸음+방위 자취도 거기서 다시 시작
+function trailFix(p, level) {
+  const last = S.trail.app[S.trail.app.length - 1];
+  trailAdd('app', p, level, !!last && (last.lv !== level || distance(last, p) > 25));
+  S.pdrPos = { lat: p.lat, lng: p.lng, lv: level };
+  trailAdd('pdr', p, level, true);
+}
+function trailStep(st) {
+  if (S.pos) trailAdd('app', S.pos, S.posLevel);
+  const h = S.heading?.heading;
+  if (h != null) { (S.hdgBuf ||= []).push(h); if (S.hdgBuf.length > 300) S.hdgBuf.shift(); }
+  // 아직 시작점이 없거나, 위치를 크게 옮겼으면(200m 넘게) 지금 자리에서 다시 시작
+  if (S.pos && (!S.pdrPos || distance(S.pdrPos, S.pos) > 200)) { S.pdrPos = { lat: S.pos.lat, lng: S.pos.lng, lv: S.posLevel }; trailAdd('pdr', S.pdrPos, S.posLevel, true); }
+  if (S.pdrPos && h != null) {
+    const q = offset(S.pdrPos, h, st);
+    S.pdrPos = { lat: q.lat, lng: q.lng, lv: S.posLevel };
+    trailAdd('pdr', q, S.posLevel);
+  }
+}
+// 걸음 추적 중에는 GPS도 같이 켜 둠 (밖에서만 잡히고, 오차 30m 넘는 값은 자취에 넣지 않음)
+let gpsTrailWatch = null;
+function startGpsTrail() {
+  if (gpsTrailWatch != null || !navigator.geolocation) return;
+  S.gpsLive = null;
+  gpsTrailWatch = navigator.geolocation.watchPosition(
+    (p) => {
+      const g = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
+      S.gpsLive = { ...g, t: Date.now() };
+      g.t = p.timestamp || Date.now();
+      gpsAssist(g);
+      if (g.acc <= 30) {
+        trailAdd('gps', g, 0);
+        // 위치가 아직 없으면 GPS로 시작 (밖, 1F)
+        if (!S.pos && S.tracking) setPosition(g, 0, `GPS (±${Math.round(g.acc)}m)`);
+      }
+      drawTrail();
+      updatePanel();
+    },
+    () => { /* 지하·실내에서는 안 잡힘: 조용히 둠 */ },
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 },
+  );
+}
+function stopGpsTrail() {
+  if (gpsTrailWatch != null) navigator.geolocation?.clearWatch(gpsTrailWatch);
+  gpsTrailWatch = null;
+  S.gpsAnchor = null;
+}
+// 편각(진북-자북): 지금 위치(없으면 지도 가운데)로 계산
+function updDeclination() {
+  if (!S.heading) return;
+  const p = S.pos || map.getCenter();
+  try { S.heading.declination = magDeclination(p.lat, p.lng ?? p.lon, yearNow()); } catch { /* 무시 */ }
+}
+function circMean(hs) {
+  let x = 0, y = 0;
+  for (const h of hs) { x += Math.cos((h * Math.PI) / 180); y += Math.sin((h * Math.PI) / 180); }
+  const R = Math.min(1, Math.hypot(x, y) / hs.length); // 반올림으로 1을 넘으면 log가 양수가 되어 NaN이 됨
+  return { mean: ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360, spread: (Math.sqrt(-2 * Math.log(Math.max(1e-9, R))) * 180) / Math.PI };
+}
+// 밖(GPS 오차 15m 이하)에서 걸을 때 GPS로 세 가지를 바로잡음
+// 1) 방향: 20m 넘게 곧게 걸으면, 그동안 휴대폰 방향의 평균과 GPS로 잰 걸은 방향을 비교해 차이의 60%를 고침
+// 2) 보폭: 100m마다 GPS 거리 ÷ 걸음 (보폭 측정 창을 켜지 않아도)
+// 3) 위치: 지상(1F 이상)이면 앱 위치를 GPS 쪽으로 당김 (경로가 있으면 경로 위에서)
+function gpsAssist(g) {
+  if (!(g.acc <= 15)) { S.gpsAnchor = null; return; }
+  const a = S.gpsAnchor;
+  if (!a) { S.gpsAnchor = { ...g, steps: S.steps }; S.hdgBuf = []; }
+  else if (distance(a, g) >= 20) {
+    const d = distance(a, g), n = S.steps - a.steps, hs = S.hdgBuf || [];
+    if (S.heading?.offset != null && n >= 15 && hs.length >= 10 && d / n > 0.3 && d / n < 1.2) {
+      const m = circMean(hs);
+      const gb = bearing(a, g);
+      const delta = angleDiff(m.mean, gb);
+      if (m.spread < 15 && Math.abs(delta) < 60) {
+        S.heading.correctBy(delta * 0.6, 'GPS로 잰 걸은 방향');
+        S.hdgFix = { delta: Math.round(delta), at: Date.now() };
+      }
+    }
+    S.gpsAnchor = { ...g, steps: S.steps };
+    S.hdgBuf = [];
+  }
+  if (!strideCal && S.settings.autoCalibrateStride) {
+    if (!S.trackCal) S.trackCal = new StrideCalibrator();
+    S.trackCal.addFix({ lat: g.lat, lng: g.lng, acc: g.acc, t: g.t || Date.now() }, S.steps);
+    const ch = S.trackCal.takeChunk(100);
+    if (ch) saveGpsChunk(ch);
+  }
+  fuseGps(g);
+}
+function fuseGps(g) {
+  if (!S.tracking || S.sim || !S.pos || !(S.posLevel >= 0) || S.holdAt) return;
+  const w = g.acc <= 6 ? 0.6 : g.acc <= 10 ? 0.4 : 0.25;
+  if (S.route) {
+    const pr = projectOnRoute(S.route, g, S.progress, 60);
+    if (!pr || pr.dist > 20 || pr.level < 0) return;
+    let np = S.progress + (pr.s - S.progress) * w;
+    if (S.cp && np > S.cp.at) np = S.cp.at;
+    S.progress = Math.max(0, Math.min(S.route.total, np));
+    const pt = pointAt(S.route, S.progress);
+    S.pos = { lat: pt.lat, lng: pt.lng };
+  } else {
+    S.pos = { lat: S.pos.lat + (g.lat - S.pos.lat) * w, lng: S.pos.lng + (g.lng - S.pos.lng) * w };
+  }
+  S.posSource = `걸음+GPS (±${Math.round(g.acc)}m)`;
+  drawMarkers();
+}
+
 
 async function setBaseLayer() {
   if (baseLayer) map.removeLayer(baseLayer);
@@ -459,6 +630,7 @@ function redrawAll() {
   renderFloors();
   drawFloor();
   drawRoute();
+  drawTrail();
   drawMarkers();
   updatePanel();
 }
@@ -491,7 +663,8 @@ function updatePanel() {
   if (h && h.heading != null) {
     const warn = h.interference > 0.35;
     hd.className = warn ? 'warn' : '';
-    hd.textContent = `🧭 ${compassWord(h.heading)} ${Math.round(h.heading)}°${warn ? ' · 나침반 간섭 큼' : ''}`;
+    const src = h.source === 'gps' ? 'GPS로 보정' : h.source === 'compass' ? `나침반${h.compassAcc != null && h.compassAcc >= 0 ? ` ±${Math.round(h.compassAcc)}°` : ''}` : h.source === 'gyro' ? '자이로만' : '';
+    hd.textContent = `🧭 ${compassWord(h.heading)} ${Math.round(h.heading)}°${src ? ` · ${src}` : ''}${warn ? ' · 나침반 간섭 큼' : ''}`;
   } else hd.textContent = '';
   $('btnDest').disabled = !S.dest;
   const tb = $('btnTrack');
@@ -548,7 +721,8 @@ function renderLegend() {
   if (!nav) S.legendOpenInNav = false;
   const hide = nav ? !S.legendOpenInNav : !!S.settings.legendHidden;
   el.classList.toggle('mini', !!hide);
-  const want = hide ? 'mini' : `full${S.route ? 'r' : ''}${undergroundView() ? 'u' : ''}`;
+  const hasTrail = S.settings.showTrail && (S.trail.app.length > 1 || S.trail.pdr.length > 1 || S.trail.gps.length > 1);
+  const want = hide ? 'mini' : `full${S.route ? 'r' : ''}${undergroundView() ? 'u' : ''}${hasTrail ? 't' : ''}`;
   if (el.dataset.k === want) return;
   el.dataset.k = want;
   el.innerHTML = hide
@@ -558,6 +732,7 @@ function renderLegend() {
        <div class="lg"><i class="d" style="background:#1967d2"></i>화장실·안내 등</div>
        <div class="lg"><i class="l" style="background:#f29900"></i>계단·엘리베이터</div>
        ${S.route ? '<div class="lg"><i class="l" style="background:#1a73e8"></i>경로</div><div class="lg"><i class="l dash"></i>추정 구간</div><div class="lg"><i class="l" style="background:#8ab4f8"></i>다른 층 경로</div>' : ''}
+       ${hasTrail ? `<div class="lg"><i class="l" style="background:${TRAIL_STYLE.app.color}"></i>걸어온 길</div><div class="lg"><i class="l" style="background:repeating-linear-gradient(90deg, ${TRAIL_STYLE.pdr.color} 0 4px, transparent 4px 8px)"></i>걸음+방위계</div>${S.trail.gps.length > 1 ? `<div class="lg"><i class="l" style="background:${TRAIL_STYLE.gps.color}"></i>GPS</div>` : ''}` : ''}
        <button data-act="legendToggle">접기</button>`;
 }
 actions.legendToggle = () => {
@@ -610,6 +785,8 @@ function setPosition(p, level, source) {
     }
   } else strideFromFix(null, S.pos, false);
   markFix(onRoute);
+  trailFix(S.pos, S.posLevel);
+  updDeclination();
   map.setView([p.lat, p.lng], Math.max(map.getZoom(), 18));
   if (!S.route && S.dest) computeRoute();
   else redrawAll();
@@ -1081,12 +1258,13 @@ $('btnHeading').onclick = () => {
     <ul class="list">
       <li><div class="t">바라보는 곳을 지도에서 찍기 (추천)</div><div class="s">휴대폰을 몸 앞쪽으로 들고, 눈앞에 보이는 통로 끝이나 가게를 지도에서 누르세요.</div>
         <div class="btns"><button class="btn primary" data-act="faceMap" ${S.pos ? '' : 'disabled'}>지도에서 찍기</button></div></li>
-      <li><div class="t">나침반 값 쓰기</div><div class="s">${h?.compass != null ? `지금 나침반 ${Math.round(h.compass)}° · ${compassOk ? '간섭 적음' : '<b style="color:#d93025">간섭 의심</b>'}` : '나침반 값 없음 (걸음 추적을 먼저 시작)'}</div>
+      <li><div class="t">나침반 값 쓰기</div><div class="s">${h?.compass != null ? `지금 나침반 ${Math.round(h.compassTrue)}°(진북) · 오차 ${h.compassAcc != null && h.compassAcc >= 0 ? `±${Math.round(h.compassAcc)}°` : '모름'} · ${compassOk ? '간섭 적음' : '<b style="color:#d93025">간섭 의심</b>'}` : '나침반 값 없음 (걸음 추적을 먼저 시작)'}${h?.compassAcc > 20 || h?.compassAcc < 0 ? '<br>나침반 오차가 커요. 휴대폰을 공중에서 8자를 그리듯 몇 번 돌리면 아이폰이 나침반을 다시 맞춰요. 설정 → 개인정보 보호 및 보안 → 위치 서비스 → 시스템 서비스 → "나침반 보정"이 켜져 있어야 해요.' : ''}</div>
         <div class="btns"><button class="btn" data-act="faceCompass" ${h?.compass != null ? '' : 'disabled'}>나침반으로 맞추기</button></div></li>
       <li><div class="t">경로 방향 쓰기</div><div class="s">지금 경로가 가리키는 통로 방향을 보고 서 있을 때.</div>
         <div class="btns"><button class="btn" data-act="faceRoute" ${S.route ? '' : 'disabled'}>경로 방향으로 맞추기</button></div></li>
     </ul>
-    <p class="muted">현재 기준: ${esc(h?.calibratedBy || '없음')}</p>`);
+    <p class="muted">현재 기준: ${esc(h?.calibratedBy || '없음')}${h ? ` · 진북 보정(편각) ${h.declination >= 0 ? '+' : ''}${h.declination.toFixed(1)}°${Math.abs(h.bias) >= 1 ? ` · 나침반 치우침 ${h.bias >= 0 ? '+' : ''}${h.bias.toFixed(0)}°` : ''}` : ''}</p>
+    <p class="muted">아이폰 나침반은 자북 기준이라 지도(진북)와 서울·오사카에서 8~9° 차이 나요. 이 앱은 그만큼 저절로 바로잡고, 나침반이 믿을 만할 때는 몇 초에 걸쳐 나침반 쪽으로 맞춰요. 밖에서 걸으면 GPS로 잰 걸은 방향과 비교해 휴대폰을 든 각도까지 바로잡아요.</p>`);
 };
 actions.faceMap = () => {
   if (!S.tracking) { toast('먼저 "걸음 추적 시작"을 눌러 센서를 켜 주세요'); return; }
@@ -1127,10 +1305,12 @@ async function startTracking({ quiet = false } = {}) {
   if (!S.heading) S.heading = new HeadingTracker({ onChange: throttle(() => { drawMarkers(); updatePanel(); }, 250) });
   if (!S.stepper) S.stepper = new StepDetector({ sensitivity: S.settings.sensitivity, onStep: onStep });
   S.stepper.sensitivity = S.settings.sensitivity;
+  updDeclination();
   S.heading.start();
   S.stepper.start();
   S.tracking = true;
   S.trackStartSteps = S.steps;
+  startGpsTrail();
   try { S.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 지원 안 함 */ }
   toast(S.route ? '걸음 추적을 켰어요. 걸으면 점이 경로를 따라가요' : '걸음 수와 방향으로 위치를 추정해요');
   updatePanel();
@@ -1140,6 +1320,8 @@ function stopTracking() {
   S.heading?.stop();
   S.stepper?.stop();
   S.tracking = false;
+  stopGpsTrail();
+  S.trackCal = null;
   S.wakeLock?.release?.();
   S.wakeLock = null;
   updatePanel();
@@ -1160,7 +1342,9 @@ function onStep() {
   const st = stride();
   if (S.route) stepAlongRoute(st);
   else stepFree(st);
+  trailStep(st);
   drawMarkers();
+  if (S.steps % 2 === 0) drawTrail();
   updatePanel();
   if (S.route && S.steps % 3 === 0) drawRoute();
 }
@@ -1597,6 +1781,7 @@ function confirmCheckpoint(cp, source) {
   S.pos = { lat: pt.lat, lng: pt.lng };
   S.posSource = source;
   markFix(true);
+  trailFix(S.pos, S.posLevel);
   map.panTo([pt.lat, pt.lng]);
   redrawAll();
   return true;
@@ -1720,6 +1905,7 @@ actions.levelDone = () => {
   S.posLevel = st.toLevel;
   S.level = st.toLevel;
   markFix(true);
+  trailFix(S.pos, S.posLevel);
   redrawAll();
 };
 // 점이 닿기 전에 사람이 먼저 계단·승강기 앞에 옴: 여기까지 거리 ÷ 걸음으로 보폭도 계산
@@ -2053,6 +2239,41 @@ actions.ugReport = () => {
 actions.ugJump = (d) => { closeSheet(); S.level = Number(d.lv); map.setView([Number(d.lat), Number(d.lng)], 17); redrawAll(); };
 
 // ───────── 메뉴·설정 ─────────
+function trailSummary() {
+  const t = S.trail;
+  const f = (k) => `${TRAIL_STYLE[k].name} ${fmtDist(trailLen(t[k]))}`;
+  const parts = [f('app'), f('pdr')];
+  if (t.gps.length) parts.push(f('gps'));
+  let gap = '';
+  const lg = t.gps[t.gps.length - 1], lp = t.pdr[t.pdr.length - 1];
+  if (lg && lp && Math.abs(lg.t - lp.t) < 60000) gap = ` · 지금 GPS와 걸음+방위계 차이 ${fmtDist(distance(lg, lp))}`;
+  return `경로가 있든 없든 걸음 추적 중 지나온 길을 그려요. 청록 실선 = 앱 위치, 갈색 점선 = 걸음 수와 방위계만으로 이은 길, 분홍 = GPS(밖에서만). ${parts.join(' · ')}${gap}`;
+}
+actions.trailToggle = () => {
+  S.settings.showTrail = !S.settings.showTrail;
+  saveSettings(S.settings);
+  drawTrail();
+  renderLegend();
+  $('btnMenu').click();
+  toast(S.settings.showTrail ? '걸어온 길을 지도에 보여 줘요' : '걸어온 길을 숨겼어요');
+};
+actions.trailFit = () => {
+  const pts = [...S.trail.app, ...S.trail.pdr, ...S.trail.gps].filter((q) => q.lv === S.level || S.level >= 0 && S.trail.gps.includes(q));
+  if (pts.length < 2) { toast('이 층에 그릴 걸어온 길이 아직 없어요'); return; }
+  closeSheet();
+  if (!S.settings.showTrail) { S.settings.showTrail = true; saveSettings(S.settings); }
+  drawTrail();
+  map.fitBounds(L.latLngBounds(pts.map((q) => [q.lat, q.lng])), { padding: [40, 40] });
+};
+actions.trailClear = () => {
+  if (!confirm('걸어온 길 기록(앱 위치·걸음+방위계·GPS)을 모두 지울까요?')) return;
+  S.trail = { app: [], pdr: [], gps: [] };
+  S.pdrPos = null;
+  try { localStorage.removeItem(TRAIL_KEY); } catch { /* 무시 */ }
+  drawTrail();
+  closeSheet();
+  toast('걸어온 길을 지웠어요');
+};
 const PLACES = [
   ['우메다 (梅田) 지하상가', 34.7025, 135.4980],
   ['난바 (難波) 난바워크', 34.6662, 135.5020],
@@ -2080,6 +2301,7 @@ $('btnMenu').onclick = () => {
       <li><div class="t">보폭 · 지금 ${stride().toFixed(2)}m (${strideSourceText()})</div><div class="s">걸음 수로 위치를 셀 때 쓰는 한 걸음 길이예요. 숫자로 직접 정하거나, GPS가 잘 잡히는 밖에서 100m 이상 걸어 배우게 할 수 있어요.${(S.settings.strideSamples || []).length ? ` GPS로 ${S.settings.strideSamples.length}번 학습했어요.` : ''}</div>
         <div class="btns"><button class="btn primary" data-act="strideSet">직접 정하기</button><button class="btn" data-act="strideCal">GPS로 맞추기 (지상)</button></div></li>
       ${strideCal || S.tracking ? `<li><div class="t">🌙 주머니 모드</div><div class="s">${strideCal ? '보폭 측정' : '걸음 추적'} 중에 화면을 켠 채 까맣게 덮어요 (화면이 꺼지면 걸음을 못 세요). 두 번 두드리면 돌아와요</div><div class="btns"><button class="btn" data-act="pocketOn">켜기</button></div></li>` : ''}
+      <li><div class="t">👣 걸어온 길</div><div class="s">${trailSummary()}</div><div class="btns"><button class="btn" data-act="trailToggle">${S.settings.showTrail ? '지도에서 숨기기' : '지도에 보이기'}</button><button class="btn" data-act="trailFit">전체 보기</button><button class="btn danger" data-act="trailClear">지우기</button></div></li>
       <li><div class="t">🧪 시뮬레이션 (걷지 않고 시험)</div><div class="s">만든 경로를 가상으로 걸어 봐요. 갈림길 카드·간판 고르기·층 이동·보폭 계산을 집에서 시험할 수 있어요</div><div class="btns"><button class="btn" data-act="simStart">${S.sim ? '시뮬레이션 끝내기' : '시작'}</button></div></li>
       <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
     </ul>
