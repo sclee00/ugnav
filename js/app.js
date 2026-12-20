@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '25 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '26 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -1145,7 +1145,11 @@ function stopTracking() {
   updatePanel();
 }
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState === 'visible' && S.tracking && !S.wakeLock) {
+  // 다른 앱에 다녀오면 화면 꺼짐 막기가 풀리므로 다시 걸어 둠 (GPS 보폭 측정 중)
+  if (document.visibilityState === 'visible' && strideCal && (!strideCal.wakeLock || strideCal.wakeLock.released)) {
+    try { strideCal.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 무시 */ }
+  }
+  if (document.visibilityState === 'visible' && S.tracking && (!S.wakeLock || S.wakeLock.released)) {
     try { S.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 무시 */ }
   }
 });
@@ -2072,6 +2076,7 @@ $('btnMenu').onclick = () => {
         <div class="btns"><button class="btn" data-act="gps">GPS로 위치 잡기 (◎ 버튼과 같음)</button></div></li>
       <li><div class="t">보폭 · 지금 ${stride().toFixed(2)}m (${strideSourceText()})</div><div class="s">걸음 수로 위치를 셀 때 쓰는 한 걸음 길이예요. 숫자로 직접 정하거나, GPS가 잘 잡히는 밖에서 100m 이상 걸어 배우게 할 수 있어요.${(S.settings.strideSamples || []).length ? ` GPS로 ${S.settings.strideSamples.length}번 학습했어요.` : ''}</div>
         <div class="btns"><button class="btn primary" data-act="strideSet">직접 정하기</button><button class="btn" data-act="strideCal">GPS로 맞추기 (지상)</button></div></li>
+      ${strideCal || S.tracking ? `<li><div class="t">🌙 주머니 모드</div><div class="s">${strideCal ? '보폭 측정' : '걸음 추적'} 중에 화면을 켠 채 까맣게 덮어요 (화면이 꺼지면 걸음을 못 세요). 두 번 두드리면 돌아와요</div><div class="btns"><button class="btn" data-act="pocketOn">켜기</button></div></li>` : ''}
       <li><div class="t">🧪 시뮬레이션 (걷지 않고 시험)</div><div class="s">만든 경로를 가상으로 걸어 봐요. 갈림길 카드·간판 고르기·층 이동·보폭 계산을 집에서 시험할 수 있어요</div><div class="btns"><button class="btn" data-act="simStart">${S.sim ? '시뮬레이션 끝내기' : '시작'}</button></div></li>
       <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
     </ul>
@@ -2254,7 +2259,8 @@ actions.strideCal = () => {
   const n = (S.settings.strideSamples || []).length;
   if (strideCal) {
     openSheet('지상에서 보폭 재는 중', `<div id="calBox"></div>
-      <div class="btns"><button class="btn primary" data-act="strideCalStop">측정 끝내기</button><button class="btn" data-act="closeSheet">닫기 (계속 재요)</button></div>
+      <div class="btns"><button class="btn primary" data-act="pocketOn">🌙 주머니 모드</button><button class="btn" data-act="closeSheet">닫기 (계속 재요)</button><button class="btn" data-act="strideCalStop">측정 끝내기</button></div>
+      <p class="muted">주머니 모드: 화면을 켠 채 까맣게 덮어요. 화면이 꺼지면 아이폰이 걸음 센서와 GPS를 멈추기 때문이에요. 두 번 두드리면 돌아와요.</p>
       <label>그동안 걸어온 보폭</label><div id="calHist">${strideHistSvg(S.settings.strideHistory)}</div>`);
     renderCal();
     return;
@@ -2269,6 +2275,55 @@ actions.strideCal = () => {
       ${n ? '<button class="btn danger" data-act="strideCalClear">GPS 학습 기록 지우기</button>' : ''}
     </div>
     <label>그동안 걸어온 보폭</label><div id="calHist">${strideHistSvg(S.settings.strideHistory)}</div>`);
+};
+// ───────── 주머니 모드: 화면을 켠 채 까맣게 덮음 (화면이 꺼지면 아이폰이 걸음 센서·GPS를 멈추므로) ─────────
+let pocket = null;
+function pocketText() {
+  if (strideCal) return `📏 보폭 재는 중 · ${Math.round(strideCal.cal.dist)}m${strideCal.cal.stride ? ` · ${strideCal.cal.stride.toFixed(2)}m` : ''}`;
+  if (S.tracking) return `👣 걸음 추적 중 · ${S.steps}걸음`;
+  return '';
+}
+actions.pocketOn = async () => {
+  if (!strideCal && !S.tracking) { toast('보폭 측정이나 걸음 추적 중에 쓸 수 있어요'); return; }
+  closeSheet();
+  hideBanner();
+  const lock = strideCal ? strideCal.wakeLock : S.wakeLock;
+  const held = lock && !lock.released;
+  if (!held) {
+    // 한 번 더 걸어 봄 (누른 순간이라 허용될 수 있음)
+    try {
+      const l = await navigator.wakeLock?.request('screen');
+      if (strideCal) strideCal.wakeLock = l; else S.wakeLock = l;
+    } catch { /* 지원 안 함 */ }
+  }
+  const ok = (strideCal ? strideCal.wakeLock : S.wakeLock) && !(strideCal ? strideCal.wakeLock : S.wakeLock).released;
+  const el = document.createElement('div');
+  el.id = 'pocket';
+  el.innerHTML = `<div class="pkTxt"></div><div class="pkHint">두 번 두드리면 돌아와요${ok ? '' : '<br>이 아이폰에서는 화면 꺼짐을 막지 못했어요. 설정 → 디스플레이 및 밝기 → 자동 잠금을 "안 함"으로 바꿔 주세요'}</div>`;
+  document.body.appendChild(el);
+  let last = 0;
+  const tap = (e) => {
+    e.preventDefault();
+    const now = Date.now();
+    if (now - last < 450) { actions.pocketOff(); return; }
+    last = now;
+    el.classList.add('peek');
+    clearTimeout(el._peek);
+    el._peek = setTimeout(() => el.classList.remove('peek'), 2500);
+  };
+  el.addEventListener('touchend', tap, { passive: false });
+  el.addEventListener('click', tap);
+  el.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+  const upd = () => { const t = el.querySelector('.pkTxt'); if (t) t.textContent = pocketText(); };
+  upd();
+  pocket = { el, timer: setInterval(() => { upd(); if (!strideCal && !S.tracking) actions.pocketOff(); }, 2000) };
+};
+actions.pocketOff = () => {
+  if (!pocket) return;
+  clearInterval(pocket.timer);
+  pocket.el.remove();
+  pocket = null;
+  updatePanel();
 };
 // 100m 묶음 하나를 저장하고 앱 보폭을 고침
 function saveGpsChunk(ch) {
