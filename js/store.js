@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS = {
   sensitivity: 1.0,
   avoidStairs: false,
   preferUnderground: true, // 지하·실내 통로 우선 (지상은 GPS가 되므로)
+  showCompass: true, // 화면 위 작은 실시간 나침반
   showTrail: true, // 걸어온 길(앱 위치·걸음+방위계·GPS)을 지도에 그릴지
   showSurface: false, // 지하층을 볼 때 지상 지도(배경)도 보여 줄지
   baseLayer: 'osm', // osm | google

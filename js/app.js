@@ -34,7 +34,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '28 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '29 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -1249,6 +1249,63 @@ map.on('click', (e) => {
   }
 });
 
+// ───────── 실시간 나침반 (화면 위, 켜고 끌 수 있음) ─────────
+const headingPanelThrottled = throttle(() => { drawMarkers(); updatePanel(); }, 250);
+function ensureHeading() {
+  if (!S.heading) S.heading = new HeadingTracker({ onChange: () => { renderCompass(); if (S.tracking || S.pos) headingPanelThrottled(); } });
+}
+function startCompass() {
+  if (!S.settings.showCompass) { renderCompass(); return; }
+  ensureHeading();
+  updDeclination();
+  S.heading.start();
+  renderCompass();
+  // 아이폰은 처음에 한 번 버튼을 눌러 센서를 허락해야 값이 들어옴
+  setTimeout(() => { if (S.heading && S.heading.compass == null && S.heading.rel == null) { S.compassNeedsTap = true; renderCompass(); } }, 1500);
+}
+function renderCompass() {
+  const el = $('compass');
+  if (!el) return;
+  el.hidden = !S.settings.showCompass;
+  if (el.hidden) return;
+  const h = S.heading?.heading;
+  const dial = el.querySelector('.cmpDial'), deg = el.querySelector('.cmpDeg');
+  if (h == null) {
+    dial.style.transform = '';
+    deg.textContent = S.compassNeedsTap ? '켜기' : '';
+    el.className = 'off';
+    return;
+  }
+  S.compassNeedsTap = false;
+  dial.style.transform = `rotate(${(-h).toFixed(1)}deg)`;
+  const t = `${Math.round(h)}°`;
+  if (deg.textContent !== t) deg.textContent = t;
+  const hd = S.heading;
+  const cls = hd.source === 'gps' ? 'gps' : hd.interference >= 0.35 || hd.source === 'gyro' ? 'warn' : 'ok';
+  if (el.className !== cls) el.className = cls;
+  el.title = `${compassWord(h)} ${Math.round(h)}° (진북)`;
+}
+$('compass').onclick = async () => {
+  if (S.compassNeedsTap || S.heading?.heading == null) {
+    const perm = await requestSensorPermission();
+    if (!perm.ok) { toast('방향 센서 권한이 필요해요. Safari 설정에서 "동작 및 방향 접근"을 허용해 주세요', 5000); return; }
+    S.compassNeedsTap = false;
+    ensureHeading();
+    S.heading.start();
+    renderCompass();
+    return;
+  }
+  $('btnHeading').onclick();
+};
+actions.compassToggle = () => {
+  S.settings.showCompass = !S.settings.showCompass;
+  saveSettings(S.settings);
+  if (S.settings.showCompass) startCompass();
+  else { renderCompass(); if (!S.tracking) S.heading?.stop(); }
+  $('btnMenu').click();
+  toast(S.settings.showCompass ? '화면 위에 실시간 나침반을 보여 줘요' : '실시간 나침반을 껐어요');
+};
+
 // ───────── 방향 맞추기 ─────────
 $('btnHeading').onclick = () => {
   const h = S.heading;
@@ -1302,7 +1359,7 @@ async function startTracking({ quiet = false } = {}) {
     if (!quiet) toast('동작·방향 센서 권한이 필요해요. Safari 설정에서 "동작 및 방향 접근"을 허용해 주세요', 5000);
     return false;
   }
-  if (!S.heading) S.heading = new HeadingTracker({ onChange: throttle(() => { drawMarkers(); updatePanel(); }, 250) });
+  ensureHeading();
   if (!S.stepper) S.stepper = new StepDetector({ sensitivity: S.settings.sensitivity, onStep: onStep });
   S.stepper.sensitivity = S.settings.sensitivity;
   updDeclination();
@@ -1317,7 +1374,7 @@ async function startTracking({ quiet = false } = {}) {
   return true;
 }
 function stopTracking() {
-  S.heading?.stop();
+  if (!S.settings.showCompass) S.heading?.stop(); // 나침반을 켜 두었으면 방향 센서는 계속
   S.stepper?.stop();
   S.tracking = false;
   stopGpsTrail();
@@ -2301,6 +2358,7 @@ $('btnMenu').onclick = () => {
       <li><div class="t">보폭 · 지금 ${stride().toFixed(2)}m (${strideSourceText()})</div><div class="s">걸음 수로 위치를 셀 때 쓰는 한 걸음 길이예요. 숫자로 직접 정하거나, GPS가 잘 잡히는 밖에서 100m 이상 걸어 배우게 할 수 있어요.${(S.settings.strideSamples || []).length ? ` GPS로 ${S.settings.strideSamples.length}번 학습했어요.` : ''}</div>
         <div class="btns"><button class="btn primary" data-act="strideSet">직접 정하기</button><button class="btn" data-act="strideCal">GPS로 맞추기 (지상)</button></div></li>
       ${strideCal || S.tracking ? `<li><div class="t">🌙 주머니 모드</div><div class="s">${strideCal ? '보폭 측정' : '걸음 추적'} 중에 화면을 켠 채 까맣게 덮어요 (화면이 꺼지면 걸음을 못 세요). 두 번 두드리면 돌아와요</div><div class="btns"><button class="btn" data-act="pocketOn">켜기</button></div></li>` : ''}
+      <li><div class="t">🧭 실시간 나침반</div><div class="s">화면 위 왼쪽에 작은 나침반을 늘 보여 줘요 (빨간 N이 진북, 위 삼각형이 휴대폰이 향한 쪽). 테두리 초록 = 나침반 믿을 만함, 파랑 = GPS로 보정, 주황 = 간섭이 있어 자이로만. 누르면 방향 맞추기.</div><div class="btns"><button class="btn" data-act="compassToggle">${S.settings.showCompass ? '끄기' : '켜기'}</button></div></li>
       <li><div class="t">👣 걸어온 길</div><div class="s">${trailSummary()}</div><div class="btns"><button class="btn" data-act="trailToggle">${S.settings.showTrail ? '지도에서 숨기기' : '지도에 보이기'}</button><button class="btn" data-act="trailFit">전체 보기</button><button class="btn danger" data-act="trailClear">지우기</button></div></li>
       <li><div class="t">🧪 시뮬레이션 (걷지 않고 시험)</div><div class="s">만든 경로를 가상으로 걸어 봐요. 갈림길 카드·간판 고르기·층 이동·보폭 계산을 집에서 시험할 수 있어요</div><div class="btns"><button class="btn" data-act="simStart">${S.sim ? '시뮬레이션 끝내기' : '시작'}</button></div></li>
       <li><div class="t">설정</div><div class="s">API 키, 키·보폭, 계단 피하기, 배경지도</div><div class="btns"><button class="btn" data-act="settings">설정 열기</button></div></li>
@@ -2767,6 +2825,7 @@ function throttle(fn, ms) {
     console.warn(e);
   }
   redrawAll();
+  startCompass();
   if (!S.area) {
     toast(S.areaMetas?.length ? '받아 둔 지도를 불러오지 못했어요. ☰ 메뉴 → 받은 지도 목록에서 골라 주세요' : '메뉴(☰) → 지도 이동으로 지역을 고른 뒤 "지금 화면 받기"를 눌러 주세요', 5000);
   }
