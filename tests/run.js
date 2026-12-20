@@ -207,5 +207,38 @@ ok(distance(start, bakery) > 0, 'geo');
   ok(idle.dist < 20 && !idle.ready, `제자리에서는 거리가 쌓이지 않음 (${idle.dist.toFixed(1)}m)`);
   ok(averageStride([{ stride: 0.7, dist: 100 }, { stride: 0.8, dist: 300 }]) === 0.78, '여러 번 학습 가중 평균');
 }
+// 지도 서버: 한 곳이 안 되면 다음 서버, 된 서버를 기억, 시간 초과면 칸을 쪼갬
+{
+  const { fetchArea, fetchAreaTiled, OVERPASS_ENDPOINTS } = await import('../js/osm.js');
+  const store = {};
+  globalThis.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); } };
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(url);
+    if (url === OVERPASS_ENDPOINTS[0]) return { ok: false, status: 504, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => ({ elements: [{ type: 'node', id: 1 }] }) };
+  };
+  const b = { s: 37.508, w: 127.056, n: 37.515, e: 127.064 };
+  const j = await fetchArea(b, { perServerMs: 1000 });
+  ok(j.elements.length === 1 && calls.length === 2 && store['ugnav.overpassServer'] === OVERPASS_ENDPOINTS[1], '첫 서버가 504면 다음 서버로, 된 서버를 기억');
+  calls.length = 0;
+  await fetchArea(b, { perServerMs: 1000 });
+  ok(calls[0] === OVERPASS_ENDPOINTS[1] && calls.length === 1, '다음에는 된 서버부터');
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ elements: [], remark: 'runtime error: Query timed out in "query" at line 3' }) });
+  let msg = '';
+  try { await fetchArea(b, { perServerMs: 1000 }); } catch (e) { msg = e.message; }
+  ok(/모두 실패/.test(msg) && /시간 초과/.test(msg) && msg.includes('overpass.private.coffee'), '200인데 중간에 끊긴 결과는 실패로, 서버별 이유: ' + msg);
+  // 큰 칸이 시간 초과면 4칸으로 쪼개 받음
+  let n = 0;
+  const big = { s: 37.505, w: 127.050, n: 37.5165, e: 127.0645 }; // 약 1.28km
+  const fetchTile = async (t) => {
+    n++;
+    const side = distance({ lat: t.s, lng: t.w }, { lat: t.n, lng: t.w });
+    if (side > 700) { const e = new Error('x'); e.fails = ['a: 시간 초과(붐빔)']; throw e; }
+    return { elements: [{ type: 'node', id: n }] };
+  };
+  const tj = await fetchAreaTiled(big, { fetchTile });
+  ok(tj.elements.length === 4, `빽빽한 곳은 칸을 쪼개 받음 (${tj.elements.length}칸)`);
+}
 console.log(fails ? `\n실패 ${fails}개` : '\n모두 통과');
 process.exit(fails ? 1 : 0);

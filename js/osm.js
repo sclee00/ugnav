@@ -2,11 +2,31 @@
 import { distance } from './geo.js';
 import { levelsFromTags, levelName } from './levels.js';
 
+// 공용 Overpass 서버 (2026년 기준). kumi.systems는 private.coffee로, mail.ru는 vk.com으로 옮겨 감.
+// overpass-api.de는 붐비고 막는 일이 잦아 뒤로 둠. 마지막으로 된 서버를 먼저 씀.
 export const OVERPASS_ENDPOINTS = [
+  'https://overpass.private.coffee/api/interpreter',
+  'https://maps.vk.com/osm/tools/overpass/api/interpreter',
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
+const PREF_KEY = 'ugnav.overpassServer';
+function orderedEndpoints() {
+  let pref = null;
+  try { pref = globalThis.localStorage?.getItem(PREF_KEY); } catch { /* 없음 */ }
+  return pref && OVERPASS_ENDPOINTS.includes(pref) ? [pref, ...OVERPASS_ENDPOINTS.filter((u) => u !== pref)] : OVERPASS_ENDPOINTS.slice();
+}
+function hostOf(u) { try { return new URL(u).host; } catch { return u; } }
+// 서버 오류를 사람이 읽을 말로
+function whyKo(e) {
+  const m = String(e?.message || e || '');
+  const code = Number((m.match(/HTTP (\d{3})/) || [])[1]);
+  if (code === 429) return '요청이 많아 잠시 막힘';
+  if (code === 504 || code === 503 || /시간 초과|timed out|timeout/i.test(m)) return '시간 초과(붐빔)';
+  if (code === 406 || code === 403) return '접속을 막음';
+  if (code) return `오류 ${code}`;
+  if (/abort/i.test(m)) return '응답이 너무 느림';
+  return '연결 안 됨';
+}
 
 const WALK_HIGHWAYS = [
   'footway', 'pedestrian', 'steps', 'corridor', 'path', 'living_street',
@@ -45,18 +65,18 @@ export function buildQuery(b) {
 .p out center tags;`;
 }
 
-/** Overpass 호출 (여러 서버 차례로 시도) */
-export async function fetchArea(bbox, { signal } = {}) {
+/** Overpass 호출 (여러 서버 차례로 시도, 마지막으로 된 서버부터) */
+export async function fetchArea(bbox, { signal, perServerMs = 60000 } = {}) {
   const q = buildQuery(bbox);
-  let lastErr;
-  for (const url of OVERPASS_ENDPOINTS) {
+  const fails = [];
+  for (const url of orderedEndpoints()) {
     try {
-      // 한 서버가 오래 붙잡지 않도록 100초 제한 (바깥 '중단'도 함께 반영)
+      // 한 서버가 오래 붙잡지 않도록 제한 (바깥 '중단'도 함께 반영)
       const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 100000);
+      const timer = setTimeout(() => ctl.abort(), perServerMs);
       const onAbort = () => ctl.abort();
       signal?.addEventListener('abort', onAbort, { once: true });
-      let res;
+      let res, json;
       try {
         res = await fetch(url, {
           method: 'POST',
@@ -64,18 +84,24 @@ export async function fetchArea(bbox, { signal } = {}) {
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           signal: ctl.signal,
         });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        json = await res.json();
       } finally {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
       }
-      if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
-      return await res.json();
+      // 200인데 '시간 초과·메모리 부족'으로 중간에 끊긴 결과는 실패로 봄
+      if (json?.remark && /runtime error|timed out|out of memory|Query run out/i.test(json.remark)) throw new Error('시간 초과 (서버가 중간에 끊음)');
+      try { globalThis.localStorage?.setItem(PREF_KEY, url); } catch { /* 무시 */ }
+      return json;
     } catch (e) {
       if (signal?.aborted) throw e;
-      lastErr = e;
+      fails.push(`${hostOf(url)}: ${whyKo(e)}`);
     }
   }
-  throw lastErr || new Error('Overpass 서버에 연결하지 못했어요');
+  const err = new Error(`지도 서버 ${fails.length}곳 모두 실패 (${fails.join(', ')})`);
+  err.fails = fails;
+  throw err;
 }
 
 /** 큰 범위를 한 변 maxSideM 이하의 칸으로 나눔 */
@@ -124,7 +150,19 @@ export async function fetchAreaTiled(bbox, { signal, onProgress, maxSideM = 1300
         json = await fetchTile(tiles[i], { signal });
         break;
       } catch (e) {
-        if (signal?.aborted || attempt >= 2) throw e;
+        if (signal?.aborted) throw e;
+        // 서울 강남처럼 자료가 빽빽하면 한 칸이 너무 커서 시간 초과가 남 → 4칸으로 쪼개 다시 (한 변 350m까지)
+        const t = tiles[i];
+        const side = distance({ lat: t.s, lng: t.w }, { lat: t.n, lng: t.w });
+        const slow = (e.fails || [String(e.message)]).some((f) => /시간 초과|느림/.test(f));
+        if (slow && side > 600) {
+          const sub = splitBBox(t, side / 2 + 1);
+          tiles.splice(i, 1, ...sub);
+          onProgress?.({ done: i, total: tiles.length, elements: elements.length, split: true });
+          attempt = -1;
+          continue;
+        }
+        if (attempt >= 2) throw e;
         await sleep(4000 * (attempt + 1), signal); // 서버 혼잡 시 잠시 쉬었다 다시
       }
     }

@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '26 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '27 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -1920,10 +1920,10 @@ async function downloadArea(force = false) {
   try {
     const json = await fetchAreaTiled(b, {
       signal: downloadCtl.signal,
-      onProgress: ({ done, total, elements }) => {
+      onProgress: ({ done, total, elements, split }) => {
         const prog = body.querySelector('#dlProg');
         const bar = body.querySelector('#dlBar');
-        if (prog) prog.textContent = `${done}/${total}칸 받음 · 항목 ${elements.toLocaleString()}개`;
+        if (prog) prog.textContent = `${done}/${total}칸 받음 · 항목 ${elements.toLocaleString()}개${split ? ' · 자료가 많아 칸을 더 잘게 나눴어요' : ''}`;
         if (bar) bar.style.width = `${Math.round((done / total) * 100)}%`;
       },
     });
@@ -1958,7 +1958,8 @@ async function downloadArea(force = false) {
     const aborted = downloadCtl?.signal.aborted;
     body.innerHTML = aborted
       ? '<p>받기를 중단했어요.</p>'
-      : `<p>받지 못했어요: ${esc(e.message)}</p><p class="muted">공용 서버가 바쁠 수 있어요. 잠시 뒤 다시 하거나 범위를 줄여 보세요. 지하에서는 인터넷이 약할 수 있으니 지상에서 받아 두세요.</p>`;
+      : `<p>지도를 받지 못했어요.</p><p class="muted">${esc(e.message)}</p><p class="muted">지도 자료는 무료 공용 서버(OpenStreetMap Overpass)에서 받는데, 요즘 붐비거나 막는 일이 잦아요. 잠시 뒤 다시 하거나, 지도를 조금 확대해 범위를 줄여 보세요. 지하에서는 인터넷이 약할 수 있으니 지상에서 받아 두세요.</p>
+        <div class="btns"><button class="btn primary" data-act="download">다시 받기</button></div>`;
   } finally {
     downloadCtl = null;
   }
@@ -2060,6 +2061,8 @@ const PLACES = [
   ['교토역 포르타', 34.9856, 135.7590],
   ['도쿄역 야에스 지하가', 35.6805, 139.7695],
   ['신주쿠역 지하', 35.6905, 139.7000],
+  ['서울 코엑스몰', 37.5116, 127.0594],
+  ['서울 강남역 지하상가', 37.4979, 127.0276],
 ];
 $('btnMenu').onclick = () => {
   openSheet('메뉴', `
