@@ -194,3 +194,9 @@ body.nav #banner { top: calc(66px + var(--safe-t)); }
 #simBar .simBtns { display: flex; gap: 5px; flex-wrap: wrap; }
 #simBar .simBtns button { flex: 1 0 auto; height: 34px; border-radius: 8px; border: 1px solid var(--line); background: #fff; font-weight: 600; font-size: 13px; padding: 0 6px; }
 .sim-dot { width: 18px; height: 18px; border-radius: 9px; border: 3px solid #757575; background: rgba(117,117,117,.25); box-sizing: border-box; }
+
+.strideGraph { margin: 6px 0 10px; }
+.strideGraph svg { display: block; background: #fff; border: 1px solid var(--line); border-radius: 10px; }
+.sgLegend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: #5f6368; margin: 4px 0; }
+.sgLegend i { display: inline-block; width: 9px; height: 9px; border-radius: 5px; margin-right: 4px; vertical-align: middle; }
+.sgLegend i.ln { width: 14px; height: 3px; border-radius: 2px; }

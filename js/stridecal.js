@@ -14,6 +14,9 @@ export class StrideCalibrator {
     this.lastAcc = null;
     this.rejected = 0;
     this.segments = 0;
+    this.cDist = 0; // 아직 저장 안 한 묶음(chunk)의 거리·걸음
+    this.cSteps = 0;
+    this.segs = []; // 받아들인 구간 {d, n, t, at(누적 거리)}
   }
   /** 걸음 수(누적)와 GPS 값을 넣음. 반환: 이번 값을 썼는지 */
   addFix({ lat, lng, acc, t }, stepCount) {
@@ -46,8 +49,33 @@ export class StrideCalibrator {
     if (s < 0.3 || s > 1.3) { this.rejected++; this.anchor = p; return false; }
     this.dist += d;
     this.steps += n;
+    this.cDist += d;
+    this.cSteps += n;
+    this.segs.push({ d, n, t: p.t, at: this.dist });
+    if (this.segs.length > 2000) this.segs.shift();
     this.anchor = p;
     return true;
+  }
+  /** 묶음이 minDist 이상 쌓였으면 그 보폭을 돌려주고 묶음을 비움 (계속 측정하며 100m마다 저장용) */
+  takeChunk(minDist = this.minDist, force = false) {
+    if (!force && !(this.cDist >= minDist)) return null;
+    const d = this.cDist, n = this.cSteps;
+    this.cDist = 0;
+    this.cSteps = 0;
+    if (!(n >= 20)) return null;
+    const s = d / n;
+    if (s < 0.35 || s > 1.1) return null;
+    return { stride: s, dist: d, steps: n };
+  }
+  /** 걸어온 거리별 보폭 (최근 windowM m 구간을 합쳐 계산) — 그래프용 */
+  rolling(windowM = 40) {
+    const out = [];
+    for (let i = 0; i < this.segs.length; i++) {
+      let d = 0, n = 0;
+      for (let j = i; j >= 0 && d < windowM; j--) { d += this.segs[j].d; n += this.segs[j].n; }
+      if (d >= windowM * 0.6 && n > 0) out.push({ x: this.segs[i].at, y: d / n });
+    }
+    return out;
   }
   get stride() { return this.steps > 0 ? this.dist / this.steps : null; }
   get ready() {

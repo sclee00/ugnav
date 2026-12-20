@@ -8,7 +8,8 @@ export const DEFAULT_SETTINGS = {
   heightCm: 170,
   strideM: 0, // 0이면 키로 계산
   strideSource: '', // manual(직접) | gps | auto(걸으며 보정) | ''(키로 계산)
-  strideLog: [], // 확인 지점 사이 {d: 거리 m, n: 걸음, how} 최근 5개
+  strideLog: [],
+  strideHistory: [], // 보폭 기록 그래프용 {at, src, s, d, n, app} 최근 300개
   sensitivity: 1.0,
   avoidStairs: false,
   preferUnderground: true, // 지하·실내 통로 우선 (지상은 GPS가 되므로)

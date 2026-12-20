@@ -33,7 +33,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '24 (12-19)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '25 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -125,7 +125,7 @@ function openSheet(title, html) {
 }
 let strideCal = null; // 지상 GPS 보폭 학습 상태
 function closeSheet() {
-  if (strideCal) stopStrideCal();
+  // GPS 보폭 측정은 창을 닫아도 계속됨 (아래 상태줄 📏를 눌러 다시 봄)
   $('sheet').hidden = true;
   $('sheetBackdrop').hidden = true;
   $('sheetBody').innerHTML = '';
@@ -482,6 +482,11 @@ function updatePanel() {
   $('stFloor').textContent = S.pos ? `층 ${levelName(S.posLevel)}${other ? ` (보는 층 ${levelName(S.level)} · 눌러서 돌아가기)` : ''}` : `보는 층 ${levelName(S.level)}`;
   $('stFloor').classList.toggle('link', !!other);
   $('stSteps').textContent = `👣 ${S.steps}걸음 · 보폭 ${stride().toFixed(2)}m`;
+  const sc = $('stCal');
+  if (sc) {
+    sc.hidden = !strideCal;
+    if (strideCal) sc.textContent = `📏 보폭 재는 중 ${Math.round(strideCal.cal.dist)}m${strideCal.cal.stride ? ` · ${strideCal.cal.stride.toFixed(2)}m` : ''}`;
+  }
   const hd = $('stHeading');
   if (h && h.heading != null) {
     const warn = h.interference > 0.35;
@@ -1490,6 +1495,61 @@ actions.simEarly = (d) => {
   simRender();
 };
 
+// ───────── 보폭 기록 (그래프용) ─────────
+// src: gps(지상 GPS 100m 묶음) · route(경로를 따라 잰 두 확인 지점) · line(직선거리) · manual(직접 정함)
+const STRIDE_HIST_MAX = 300;
+function pushStrideHist(e) {
+  const h = (S.settings.strideHistory || []).concat({ at: Date.now(), ...e, s: Math.round(e.s * 1000) / 1000, app: Math.round(stride() * 100) / 100 }).slice(-STRIDE_HIST_MAX);
+  S.settings.strideHistory = h;
+}
+const HIST_COLOR = { gps: '#1a73e8', route: '#e37400', line: '#8e24aa', manual: '#5f6368' };
+const HIST_NAME = { gps: 'GPS 100m', route: '확인 지점(경로)', line: '확인 지점(직선)', manual: '직접 정함' };
+function svgEsc(t) { return String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+// 지금까지 걸어온 보폭: 점 = 측정 한 번, 초록 선 = 그때 앱이 쓴 보폭
+function strideHistSvg(hist) {
+  if (!hist?.length) return '<p class="muted">아직 기록이 없어요. GPS로 걷거나, 지하에서 간판으로 위치를 두 번 잡으면 쌓여요.</p>';
+  const W = 320, H = 170, L0 = 34, R0 = 8, T0 = 10, B0 = 26;
+  const ys = hist.flatMap((e) => [e.s, e.app]).filter((v) => v > 0);
+  let lo = Math.min(...ys, stride()) - 0.04, hi = Math.max(...ys, stride()) + 0.04;
+  if (hi - lo < 0.2) { const m = (hi + lo) / 2; lo = m - 0.1; hi = m + 0.1; }
+  const n = hist.length;
+  const X = (i) => L0 + (n === 1 ? (W - L0 - R0) / 2 : (i * (W - L0 - R0)) / (n - 1));
+  const Y = (v) => T0 + ((hi - v) * (H - T0 - B0)) / (hi - lo);
+  let g = '';
+  for (let k = 0; k <= 4; k++) {
+    const v = lo + ((hi - lo) * k) / 4;
+    g += `<line x1="${L0}" x2="${W - R0}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="#e0e0e0"/><text x="${L0 - 4}" y="${(Y(v) + 4).toFixed(1)}" font-size="10" text-anchor="end" fill="#5f6368">${v.toFixed(2)}</text>`;
+  }
+  const app = hist.map((e, i) => `${X(i).toFixed(1)},${Y(e.app).toFixed(1)}`).join(' ');
+  g += `<polyline points="${app}" fill="none" stroke="#188038" stroke-width="2.5"/>`;
+  hist.forEach((e, i) => { g += `<circle cx="${X(i).toFixed(1)}" cy="${Y(e.s).toFixed(1)}" r="3.5" fill="${HIST_COLOR[e.src] || '#5f6368'}"><title>${svgEsc(`${new Date(e.at).toLocaleString('ko-KR')} · ${HIST_NAME[e.src] || ''} ${e.s.toFixed(2)}m${e.d ? ` (${Math.round(e.d)}m ÷ ${e.n}걸음)` : ''}`)}</title></circle>`; });
+  const day = (t) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}`; };
+  g += `<text x="${L0}" y="${H - 8}" font-size="10" fill="#5f6368">${day(hist[0].at)}</text><text x="${W - R0}" y="${H - 8}" font-size="10" text-anchor="end" fill="#5f6368">${day(hist[n - 1].at)}</text>`;
+  const used = [...new Set(hist.map((e) => e.src))];
+  const legend = used.map((k) => `<span><i style="background:${HIST_COLOR[k]}"></i>${HIST_NAME[k] || k}</span>`).join('') + '<span><i class="ln" style="background:#188038"></i>앱이 쓴 보폭</span>';
+  const last = hist.slice(-10);
+  const avg = last.reduce((a, e) => a + e.s, 0) / last.length;
+  return `<div class="strideGraph"><svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="보폭 기록 그래프">${g}</svg><div class="sgLegend">${legend}</div>
+    <div class="muted">기록 ${n}번 · 최근 ${last.length}번 평균 ${avg.toFixed(2)}m · 지금 앱 보폭 ${stride().toFixed(2)}m</div></div>`;
+}
+// 이번 GPS 측정: 걸은 거리별 보폭 (최근 40m 구간)
+function strideLiveSvg(pts, cur) {
+  if (pts.length < 2) return '';
+  const W = 320, H = 120, L0 = 34, R0 = 8, T0 = 8, B0 = 22;
+  const ys = pts.map((p) => p.y).concat(cur || []);
+  let lo = Math.min(...ys) - 0.03, hi = Math.max(...ys) + 0.03;
+  if (hi - lo < 0.15) { const m = (hi + lo) / 2; lo = m - 0.075; hi = m + 0.075; }
+  const x1 = pts[pts.length - 1].x || 1;
+  const X = (x) => L0 + (x * (W - L0 - R0)) / x1;
+  const Y = (v) => T0 + ((hi - v) * (H - T0 - B0)) / (hi - lo);
+  let g = '';
+  for (const v of [lo + 0.01, (lo + hi) / 2, hi - 0.01]) g += `<line x1="${L0}" x2="${W - R0}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="#e0e0e0"/><text x="${L0 - 4}" y="${(Y(v) + 4).toFixed(1)}" font-size="10" text-anchor="end" fill="#5f6368">${v.toFixed(2)}</text>`;
+  if (cur) g += `<line x1="${L0}" x2="${W - R0}" y1="${Y(cur).toFixed(1)}" y2="${Y(cur).toFixed(1)}" stroke="#188038" stroke-dasharray="4 4"/>`;
+  g += `<polyline points="${pts.map((p) => `${X(p.x).toFixed(1)},${Y(p.y).toFixed(1)}`).join(' ')}" fill="none" stroke="#1a73e8" stroke-width="2"/>`;
+  g += `<text x="${L0}" y="${H - 6}" font-size="10" fill="#5f6368">0m</text><text x="${W - R0}" y="${H - 6}" font-size="10" text-anchor="end" fill="#5f6368">${Math.round(x1)}m</text>`;
+  return `<div class="strideGraph"><svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="이번 측정 보폭 그래프">${g}</svg><div class="sgLegend"><span><i class="ln" style="background:#1a73e8"></i>이번 측정 (최근 40m씩)</span><span><i class="ln" style="background:#188038"></i>앱 보폭</span></div></div>`;
+}
+
 // ───────── 보폭: 확인한 두 지점 사이 거리 ÷ 그 사이 걸음 수 ─────────
 const STRIDE_LOG_MAX = 5;
 function markFix(onRoute) {
@@ -1506,6 +1566,7 @@ function recordStride(dist, n, how) {
   S.settings.strideLog = log;
   S.settings.strideM = Math.round((D / N) * 100) / 100;
   S.settings.strideSource = 'auto';
+  pushStrideHist({ src: how === '경로' ? 'route' : 'line', s: m, d: dist, n });
   saveSettings(S.settings);
   toast(`보폭 ${S.settings.strideM}m = ${Math.round(D)}m ÷ ${N}걸음${log.length > 1 ? ` (최근 ${log.length}구간 합)` : ''}`, 4000);
   return true;
@@ -1734,6 +1795,7 @@ function stepFree(st) {
 $('btnDest').onclick = () => actions.destInfo();
 $('stFloor').onclick = () => actions.myFloor();
 $('stSteps').onclick = () => actions.strideSet();
+$('stCal').onclick = () => actions.strideCal();
 // 장소 사진 (Google 장소 사진). 이름과 좌표로 80m 안의 Google 장소를 찾아 그 사진을 보여 줌
 async function loadPlacePhotos(box, d) {
   const key = S.settings.googleKey;
@@ -2115,6 +2177,8 @@ actions.strideSet = () => {
   const v = stride().toFixed(2);
   openSheet('보폭 직접 정하기', `<form class="form" id="strideForm">
     <p class="muted" style="margin-top:0">지금 보폭 <b>${v}m</b> · ${esc(strideSourceText())}</p>
+    <label>그동안 걸어온 보폭</label>
+    ${strideHistSvg(s.strideHistory)}
     <label>한 걸음 길이 (m)</label>
     <div class="stepper">
       <button type="button" class="btn" data-act="strideNudge" data-d="-0.05">−5cm</button>
@@ -2175,6 +2239,7 @@ document.addEventListener('submit', (e) => {
   if (!(v >= 0.3 && v <= 1.2)) { toast('보폭은 0.30~1.20m 사이로 넣어 주세요'); return; }
   S.settings.strideM = Math.round(v * 100) / 100;
   S.settings.strideSource = 'manual';
+  pushStrideHist({ src: 'manual', s: S.settings.strideM });
   S.settings.strideLog = []; // 새 기준: 지난 계산 기록은 버림
   S.settings.autoCalibrateStride = f.get('autoCalibrateStride') === 'on';
   saveSettings(S.settings);
@@ -2187,24 +2252,48 @@ document.addEventListener('submit', (e) => {
 // ───────── 지상에서 GPS로 보폭 학습 ─────────
 actions.strideCal = () => {
   const n = (S.settings.strideSamples || []).length;
+  if (strideCal) {
+    openSheet('지상에서 보폭 재는 중', `<div id="calBox"></div>
+      <div class="btns"><button class="btn primary" data-act="strideCalStop">측정 끝내기</button><button class="btn" data-act="closeSheet">닫기 (계속 재요)</button></div>
+      <label>그동안 걸어온 보폭</label><div id="calHist">${strideHistSvg(S.settings.strideHistory)}</div>`);
+    renderCal();
+    return;
+  }
   openSheet('지상에서 보폭 맞추기', `
-    <p>GPS가 잘 잡히는 <b>밖</b>에서, 지하에서 쓸 때처럼 휴대폰을 손에 들고 평소 걸음으로 <b>100m 이상</b> 걸어 주세요. 건물 사이보다 탁 트인 보도가 좋아요. 걷는 동안 이 창을 열어 두세요 (닫으면 멈춰요).</p>
-    <p class="muted">지금 보폭 ${stride().toFixed(2)}m (${strideSourceText()})${n ? ` · GPS로 ${n}번 학습` : ''}</p>
+    <p>GPS가 잘 잡히는 <b>밖</b>에서, 지하에서 쓸 때처럼 휴대폰을 손에 들고 평소 걸음으로 걸어 주세요. <b>켜 둔 동안 계속</b> 재고, <b>100m마다</b> 그 구간 보폭을 기록해 앱 보폭(최근 5구간을 거리로 가중 평균)을 고쳐요. 이 창을 닫아도 계속 재고, 아래 상태줄의 📏를 누르면 다시 볼 수 있어요.</p>
+    <p class="muted">화면이 꺼지면 걸음 센서가 멈춰서 화면은 켜 둔 채로 있게 해요. 지금 보폭 ${stride().toFixed(2)}m (${strideSourceText()})${n ? ` · GPS로 ${n}구간 학습` : ''}</p>
     <div id="calBox"></div>
     <div class="btns">
-      <button class="btn primary" data-act="strideCalStart">시작</button>
+      <button class="btn primary" data-act="strideCalStart">측정 시작</button>
       <button class="btn" data-act="strideSet">숫자로 직접 정하기</button>
-      ${n ? '<button class="btn danger" data-act="strideCalClear">학습 기록 지우기</button>' : ''}
-    </div>`);
+      ${n ? '<button class="btn danger" data-act="strideCalClear">GPS 학습 기록 지우기</button>' : ''}
+    </div>
+    <label>그동안 걸어온 보폭</label><div id="calHist">${strideHistSvg(S.settings.strideHistory)}</div>`);
 };
+// 100m 묶음 하나를 저장하고 앱 보폭을 고침
+function saveGpsChunk(ch) {
+  const samples = (S.settings.strideSamples || []).concat({ stride: Math.round(ch.stride * 1000) / 1000, dist: Math.round(ch.dist), steps: ch.steps, at: Date.now() }).slice(-10);
+  S.settings.strideSamples = samples;
+  const before = stride();
+  S.settings.strideM = averageStride(samples);
+  S.settings.strideSource = 'gps';
+  S.settings.strideLog = []; // 새 기준: 지난 계산 기록은 버림
+  pushStrideHist({ src: 'gps', s: ch.stride, d: ch.dist, n: ch.steps });
+  saveSettings(S.settings);
+  if (strideCal) strideCal.chunks = (strideCal.chunks || 0) + 1;
+  updatePanel();
+  const h = $('calHist');
+  if (h) h.innerHTML = strideHistSvg(S.settings.strideHistory);
+  toast(`📏 ${Math.round(ch.dist)}m 구간 보폭 ${ch.stride.toFixed(2)}m → 앱 보폭 ${before.toFixed(2)}m에서 ${S.settings.strideM.toFixed(2)}m로`, 3500);
+}
 actions.strideCalStart = async () => {
-  if (!navigator.geolocation) { toast('이 기기에서는 GPS를 쓸 수 없어요'); return; }
+  if (!navigator.geolocation) { toast(gpsErrText(), 5000); return; }
   const perm = await requestSensorPermission();
   if (!perm.ok) { toast('동작·방향 센서 권한이 필요해요. Safari 설정에서 "동작 및 방향 접근"을 허용해 주세요', 5000); return; }
   if (strideCal) stopStrideCal();
   const cal = new StrideCalibrator();
   const st = {
-    cal, stepCount: 0, acc: null, gotFix: false, error: '',
+    cal, stepCount: 0, acc: null, gotFix: false, error: '', chunks: 0, startedAt: Date.now(),
     stepper: new StepDetector({ sensitivity: S.settings.sensitivity, onStep: (n) => { st.stepCount = n; renderCal(); } }),
   };
   strideCal = st;
@@ -2213,17 +2302,19 @@ actions.strideCalStart = async () => {
     (p) => {
       if (strideCal !== st) return;
       st.gotFix = true;
+      st.error = '';
       st.acc = p.coords.accuracy;
       cal.addFix({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: p.timestamp || Date.now() }, st.stepCount);
+      const ch = cal.takeChunk(100);
+      if (ch) saveGpsChunk(ch);
       renderCal();
     },
     (e) => { if (strideCal === st) { st.error = gpsErrText(e); renderCal(); } },
     { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 },
   );
   try { st.wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 지원 안 함 */ }
-  const btns = document.querySelector('#sheetBody .btns');
-  if (btns) btns.innerHTML = '<button class="btn primary" data-act="strideCalSave" id="calSave" disabled>끝내고 저장</button><button class="btn" data-act="strideCalCancel">취소</button>';
-  renderCal();
+  actions.strideCal();
+  updatePanel();
 };
 const renderCal = throttle(() => {
   const st = strideCal;
@@ -2235,19 +2326,18 @@ const renderCal = throttle(() => {
   if (st.error && !st.gotFix) msg = `GPS를 쓸 수 없어요. ${esc(st.error)}`;
   else if (!st.gotFix) msg = '<span class="spinner"></span>GPS 신호를 기다리는 중…';
   else if (st.acc > c.maxAcc) msg = `GPS 오차가 커서(±${Math.round(st.acc)}m) 지금 구간은 빼고 있어요. 탁 트인 곳으로 가 주세요.`;
-  else if (c.ready) msg = '✅ 저장할 수 있어요. 더 걸으면 더 정확해져요.';
-  else msg = `계속 걸어 주세요. ${Math.max(0, Math.ceil(c.minDist - c.dist))}m 더 걸으면 저장할 수 있어요.`;
-  box.innerHTML = `<div class="calStats">
+  else msg = `계속 걸어 주세요. 다음 기록까지 ${Math.max(0, Math.ceil(100 - c.cDist))}m${st.chunks ? ` · 지금까지 ${st.chunks}구간 기록` : ''}`;
+  setHtml(box, `<div class="calStats">
       <div><b>${st.stepCount}</b><span>걸음</span></div>
       <div><b>${Math.round(c.dist)}m</b><span>GPS 거리</span></div>
-      <div><b>${s ? s.toFixed(2) + 'm' : '—'}</b><span>추정 보폭</span></div>
+      <div><b>${s ? s.toFixed(2) + 'm' : '—'}</b><span>이번 측정 보폭</span></div>
       <div><b>${st.acc != null ? '±' + Math.round(st.acc) + 'm' : '—'}</b><span>GPS 오차</span></div>
     </div>
-    <div class="progressBar"><div style="width:${Math.min(100, (c.dist / c.minDist) * 100)}%"></div></div>
-    <p class="${c.ready ? '' : 'muted'}">${msg}</p>`;
-  const save = $('calSave');
-  if (save) save.disabled = !c.ready;
-}, 300);
+    <div class="progressBar"><div style="width:${Math.min(100, c.cDist)}%"></div></div>
+    <p class="muted">${msg}</p>
+    ${strideLiveSvg(c.rolling(40), stride())}`);
+  updatePanel();
+}, 500);
 function stopStrideCal() {
   const st = strideCal;
   if (!st) return;
@@ -2255,24 +2345,23 @@ function stopStrideCal() {
   st.stepper.stop();
   if (st.watchId != null) navigator.geolocation.clearWatch(st.watchId);
   st.wakeLock?.release?.();
-}
-actions.strideCalCancel = () => { stopStrideCal(); actions.strideCal(); };
-actions.strideCalSave = () => {
-  const st = strideCal;
-  if (!st || !st.cal.ready) return;
-  const c = st.cal;
-  stopStrideCal();
-  const samples = (S.settings.strideSamples || []).concat({ stride: Math.round(c.stride * 1000) / 1000, dist: Math.round(c.dist), steps: c.steps, at: Date.now() }).slice(-10);
-  S.settings.strideSamples = samples;
-  S.settings.strideM = averageStride(samples);
-  S.settings.strideSource = 'gps';
-  S.settings.strideLog = []; // 새 기준: 지난 계산 기록은 버림
-  saveSettings(S.settings);
   updatePanel();
-  openSheet('지상에서 보폭 맞추기', `<p>보폭을 <b>${S.settings.strideM.toFixed(2)}m</b>로 저장했어요.</p>
-    <p class="muted">이번 측정 ${c.stride.toFixed(2)}m (${Math.round(c.dist)}m, ${c.steps}걸음)${samples.length > 1 ? ` · 최근 ${Math.min(5, samples.length)}번을 거리로 가중 평균` : ''}. 지하에서 간판으로 위치를 두 번 잡으면 그 사이 걸음으로 조금씩 더 다듬어져요.</p>
-    <div class="btns"><button class="btn" data-act="strideCalStart">한 번 더 하기</button><button class="btn" data-act="closeSheet">닫기</button></div>`);
+}
+// 끝낼 때 남은 구간도 50m 넘으면 기록
+actions.strideCalStop = () => {
+  const st = strideCal;
+  if (!st) { actions.strideCal(); return; }
+  const left = st.cal.cDist >= 50 ? st.cal.takeChunk(50, true) : null;
+  if (left) saveGpsChunk(left);
+  const c = st.cal, chunks = st.chunks;
+  stopStrideCal();
+  openSheet('지상에서 보폭 맞추기', `<p>측정을 끝냈어요. ${chunks ? `${chunks}구간을 기록했고, 앱 보폭은 <b>${stride().toFixed(2)}m</b>예요.` : '100m를 채운 구간이 없어 앱 보폭은 그대로예요.'}</p>
+    <p class="muted">이번 측정 ${c.stride ? c.stride.toFixed(2) + 'm' : '—'} (${Math.round(c.dist)}m, ${c.steps}걸음)</p>
+    <label>그동안 걸어온 보폭</label>${strideHistSvg(S.settings.strideHistory)}
+    <div class="btns"><button class="btn" data-act="strideCalStart">다시 재기</button><button class="btn" data-act="closeSheet">닫기</button></div>`);
 };
+actions.strideCalSave = actions.strideCalStop;
+actions.strideCalCancel = () => { stopStrideCal(); actions.strideCal(); };
 actions.strideCalClear = () => {
   if (!confirm('GPS 보폭 학습 기록을 지우고 키로 계산한 보폭으로 돌아갈까요?')) return;
   S.settings.strideSamples = [];
