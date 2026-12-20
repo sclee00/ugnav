@@ -34,7 +34,7 @@ const S = {
   wakeLock: null,
 };
 
-const APP_VERSION = '29 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
+const APP_VERSION = '30 (12-20)'; // 새로고침 후 메뉴 맨 아래에서 바뀌었는지 확인
 
 // ───────── 지도 ─────────
 const map = L.map('map', { zoomControl: false, preferCanvas: true, maxZoom: 21 }).setView([34.7025, 135.4980], 17);
@@ -2812,7 +2812,43 @@ function throttle(fn, ms) {
 }
 
 // ───────── 시작 ─────────
+// 앱을 열 때: 지금 GPS 위치를 한 번 물어봄 (지하라 안 잡히면 지난번에 보던 곳)
+function quickGps(ms = 10000) {
+  return new Promise((res) => {
+    if (!navigator.geolocation) { res(null); return; }
+    let done = false;
+    const fin = (v) => { if (!done) { done = true; res(v); } };
+    setTimeout(() => fin(null), ms + 500);
+    navigator.geolocation.getCurrentPosition(
+      (p) => fin({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }),
+      () => fin(null),
+      { enableHighAccuracy: true, maximumAge: 60000, timeout: ms },
+    );
+  });
+}
+const VIEW_KEY = 'ugnav.view';
+map.on('moveend', () => { try { const c = map.getCenter(); localStorage.setItem(VIEW_KEY, JSON.stringify([c.lat, c.lng, map.getZoom()])); } catch { /* 무시 */ } });
+async function startAtGps(gpsP) {
+  const g = await gpsP;
+  if (!g) return false;
+  if (S.pos) return false; // 그사이 위치를 정했으면 건드리지 않음
+  const covered = (S.area && inBBox(S.area.bbox, g)) || (S.areaMetas || []).find((a) => inBBox(a.bbox, g));
+  if (covered && covered.key && covered.key !== S.areaKey) await loadAreaKey(covered.key, { fit: false });
+  if (g.acc <= 30) {
+    setPosition({ lat: g.lat, lng: g.lng }, 0, `GPS (±${Math.round(g.acc)}m)`);
+  } else {
+    map.setView([g.lat, g.lng], Math.max(map.getZoom(), 17));
+  }
+  if (!covered) {
+    showBanner(`<b>📍 지금 GPS 위치에서 시작했어요 (±${Math.round(g.acc)}m)</b><div class="bsub">여기는 받아 둔 지도가 없어요. 이 주변 지도를 받으면 길찾기를 할 수 있어요.</div><div class="row"><button class="primary" data-act="gpsDownload">이 화면 지도 받기</button><button data-act="bannerClose">닫기</button></div>`);
+  } else toast(`📍 지금 GPS 위치에서 시작했어요 (±${Math.round(g.acc)}m${g.acc <= 30 ? ', 1F' : ', 오차가 커서 지도만 옮김'})`, 3500);
+  return true;
+}
+
 (async function init() {
+  // 지난번에 보던 곳에서 시작 (처음 열면 오사카역)
+  try { const v = JSON.parse(localStorage.getItem(VIEW_KEY) || 'null'); if (Array.isArray(v) && v.length === 3) map.setView([v[0], v[1]], v[2]); } catch { /* 무시 */ }
+  const gpsP = S.settings.startAtGps === false ? Promise.resolve(null) : quickGps();
   await setBaseLayer();
   try { await navigator.storage?.persist?.(); } catch { /* 지원 안 함: 저장한 지도가 지워지지 않게 요청 */ }
   try {
@@ -2820,13 +2856,14 @@ function throttle(fn, ms) {
     const metas = await refreshAreaMetas();
     const k = lastArea.get();
     const key = (k && metas.some((m) => m.key === k)) ? k : metas[0]?.key;
-    if (key) await loadAreaKey(key);
+    if (key) await loadAreaKey(key, { fit: !localStorage.getItem(VIEW_KEY) });
   } catch (e) {
     console.warn(e);
   }
   redrawAll();
   startCompass();
-  if (!S.area) {
+  const atGps = await startAtGps(gpsP);
+  if (!S.area && !atGps) {
     toast(S.areaMetas?.length ? '받아 둔 지도를 불러오지 못했어요. ☰ 메뉴 → 받은 지도 목록에서 골라 주세요' : '메뉴(☰) → 지도 이동으로 지역을 고른 뒤 "지금 화면 받기"를 눌러 주세요', 5000);
   }
   if ('serviceWorker' in navigator) {
